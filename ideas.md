@@ -5,12 +5,12 @@ Skips everything in README §9.
 
 | # | slug | What if... | Physics anchor | Status |
 |---|---|---|---|---|
-| 1 | sun_off | the Sun turned off | light delay 499 s, geothermal 0.03%, ~35 K | done |
-| 2 | oceans_drained | the oceans drained | 1.33e9 km³, mean depth 3.7 km, Challenger Deep ~10.9 km | |
-| 3 | sneeze_space | you sneezed in space | no air, no sound; droplets keep moving, Newton 3rd law recoil | |
-| 4 | rain_year | it rained for a whole year | ~990 mm/yr global mean; 1 yr at 10 mm/h = ~87 m | |
-| 5 | earth_double | Earth was twice as big | g ∝ R at same density = 2g; mass ×8 | |
-| 6 | mass_flush | everyone flushed at once | ~8e9 people × ~6 L ≈ 4.8e10 L = ~19,000 Olympic pools | |
+| 1 | sun_off | the Sun turned off | light delay 499 s, geothermal 0.03%, ~35 K | posted |
+| 2 | oceans_drained | the oceans drained | 1.33e9 km³, mean depth 3.7 km, Challenger Deep ~10.9 km | posted |
+| 3 | (built as #6) sneeze_space | you sneezed in space | no air, no sound; droplets keep moving, Newton 3rd law recoil | scheduled 12-16 21:00 |
+| 4 | rain_year | it rained for a whole year | ~990 mm/yr global mean; 1 yr at 10 mm/h = ~87 m | scheduled 12-15 22:00 |
+| 5 | earth_double | Earth was twice as big | g ∝ R at same density = 2g; mass ×8 | scheduled 12-16 12:00 |
+| 6 | mass_flush | everyone flushed at once | ~8e9 people × ~6 L ≈ 4.8e10 L = ~19,000 Olympic pools | scheduled 12-16 18:00 |
 | 7 | light_50kmh | the speed of light was 50 km/h | 299,792 km/s vs 13.9 m/s; Sun 8 min → ~340,000 yr | |
 | 8 | dig_forever | you dug straight down forever | crust 35 km, core 6,371 km, T up to ~5,200 °C | |
 | 9 | no_air_5s | Earth had no atmosphere for 5 s | pressure 101 kPa; ears/lungs; water boils ~ at 0.6 kPa | |
