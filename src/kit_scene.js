@@ -146,7 +146,7 @@ function placePerson(p, c, base, t, env, ph) {
 }
 function updateField(t) {
   const s = stageAt(t), ls = t - s.start, env = shoutEnv(t), k = s.key, e = envOf(k, ls, t);
-  applySky(e);
+  applySky(e); if (e.fog) { field.fog.near = e.fog[0]; field.fog.far = e.fog[1]; }
   const g = e.ground ?? 'grass'; gMat.color.set(typeof g === 'number' ? g : GROUND[g]);
   groundMesh.visible = g !== 'none'; groundMesh.position.set(0, 0, e.beachZ !== undefined ? e.beachZ + 2000 : 0);
   bedMesh.visible = wallMesh.visible = e.bedY !== undefined;

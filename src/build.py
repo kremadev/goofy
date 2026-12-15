@@ -4,7 +4,7 @@ import pathlib, sys
 D = pathlib.Path(__file__).parent; slug, title = sys.argv[1], sys.argv[2]
 J = (D/'jump_body.js').read_text().split('\n'); sl = lambda a, b: '\n'.join(J[a-1:b]) + '\n'
 rd = lambda n: (D/n).read_text()
-body = (sl(1, 20) + rd(f'{slug}_defs.js') + rd('kit_part.js') + sl(68, 140) + rd('kit_scene.js') + rd(f'{slug}_fx.js')
+body = (sl(1, 20) + rd(f'{slug}_defs.js') + rd('kit_part.js') + sl(68, 140) + rd('kit_scene.js') + rd('kit_props.js') + rd(f'{slug}_fx.js')
         + sl(435, 498) + rd('kit_audio.js') + rd(f'{slug}_audio.js') + rd('kit_audio_end.js') + sl(544, 580)).replace('everyone_jumps', slug)
 mo = rd('src_moon.html').split('\n')
 head = '\n'.join(mo[:30]).replace('<title>Moon Crash</title>', f'<title>{title}</title>')
