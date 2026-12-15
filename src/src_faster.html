@@ -1,0 +1,1014 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Faster Every Minute</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;color:#fff;font-family:system-ui,sans-serif;overflow:hidden}
+  body{display:flex;align-items:center;justify-content:center}
+  #out{height:100vh;aspect-ratio:9/16;max-width:100vw;display:block;background:#111}
+  #ui{position:fixed;top:12px;left:12px;display:flex;gap:8px;z-index:2}
+  button{font:600 14px system-ui,sans-serif;padding:9px 14px;border-radius:8px;border:0;cursor:pointer;background:#eee;color:#111}
+  button#rec{background:#e5383b;color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  #status{position:fixed;bottom:12px;left:12px;font:13px ui-monospace,monospace;opacity:.85;z-index:2}
+  body.clean #ui,body.clean #status{display:none}
+</style>
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}
+</script>
+</head>
+<body>
+<div id="ui">
+  <button id="play">▶ Preview</button>
+  <button id="rec">● Record video</button>
+</div>
+<canvas id="out" width="1080" height="1920"></canvas>
+<div id="status">ready</div>
+
+<script type="module">
+import * as THREE from 'three';
+
+/* ============================================================
+   What if you got 2x faster every minute?
+   ?t=12.5  -> still frame at that time     ?clean -> hide buttons
+   ============================================================ */
+const params = new URLSearchParams(location.search);
+
+/* =====================  helpers  ===================== */
+const W = 1080, H = 1920;
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+const smooth = x => { x = clamp(x); return x * x * (3 - 2 * x); };
+const lerp = (a, b, t) => a + (b - a) * t;
+function rng(seed) {
+  return () => {
+    seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+    let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+const UP = new THREE.Vector3(0, 1, 0);
+const C_KMH = 1079252849;            // speed of light in km/h
+
+/* =====================  timeline  ===================== */
+// minute, caption, seconds on screen. speed = 5 km/h * 2^minute
+const DEFS = [
+  [0, "Walking", 3.0],
+  [1, "Jogging", 2.0],
+  [2, "Running", 2.0],
+  [3, "Usain Bolt speed", 2.2],
+  [4, "Keeping up with a car", 2.2],
+  [5, "Highway speed. Bye, car.", 2.2],
+  [6, "Formula 1 speed", 2.2],
+  [7, "Racing a jet plane", 2.4],
+  [8, "SONIC BOOM.\nYou broke the sound barrier.", 3.6],
+  [9, "Faster than the Concorde.\nAnd faster than your own voice.", 2.4],
+  [10, "Air friction sets\nyour shoes on fire", 3.0],
+  [11, "Around the world in 4 hours", 2.6],
+  [12, "Around the world in 2 hours", 2.4],
+  [13, "Escape velocity.\nBye, Earth.", 4.0],
+  [22, "Passing the Moon", 3.4],
+  [28, "Faster than light.\nPhysics says no.", 3.8],
+  [35, "Past Neptune.\nLeaving the solar system.", 3.2],
+  [48, "Passing the nearest star", 3.2],
+  [63, "Crossing the entire\nMilky Way", 4.4],
+  [64, "...wait.\nWhere's home?", 3.6],
+];
+const STAGES = [];
+{ let s = 0; for (const [m, label, d] of DEFS) { STAGES.push({ m, label, start: s, dur: d, kmh: 5 * 2 ** m }); s += d; } }
+const stage = m => STAGES.find(x => x.m === m);
+const st = m => stage(m).start;
+
+const T_BOOM   = st(8) + 0.9;
+const T_FIRE   = st(10) + 0.4;
+const T_ORBIT  = st(11);
+const T_LAUNCH = st(13) + 0.3;
+const T_CRUISE = st(22);
+const T_FTL    = st(28) + 0.6;
+const T_GAL    = st(63);
+const T_FLASH  = st(64) + stage(64).dur;
+const T_MORAL  = T_FLASH + 0.45;
+const DUR      = T_MORAL + 4.5;
+
+function stageIndex(t) { let i = 0; for (let k = 0; k < STAGES.length; k++) if (t >= STAGES[k].start) i = k; return i; }
+const stageAt = t => STAGES[stageIndex(t)];
+// smooth "minute" value (log2 of speed), eases between stages
+function mSmooth(t) {
+  const i = stageIndex(t); if (i === 0) return 0;
+  return lerp(STAGES[i - 1].m, STAGES[i].m, smooth((t - STAGES[i].start) / 0.5));
+}
+function fmtSpeed(kmh) {
+  if (kmh < 1e6) return `${Math.round(kmh).toLocaleString('en-US')} km/h`;
+  if (kmh < C_KMH) return `${Math.round(kmh / 1e6)} million km/h`;
+  const c = kmh / C_KMH;
+  if (c < 10) return `${c.toFixed(2)}× light speed`;
+  if (c < 1e3) return `${Math.round(c)}× light speed`;
+  if (c < 1e6) return `${Math.round(c / 1e3)} thousand× light speed`;
+  if (c < 1e9) return `${(c / 1e6).toFixed(1)} million× light speed`;
+  return `${Math.round(c / 1e9)} billion× light speed`;
+}
+
+/* ---------- integrated tables (distance, leg phase) so everything is a pure function of t ---------- */
+const DT = 1 / 120, NT = Math.ceil((DUR + 2) / DT);
+function integrate(vfn) {
+  const a = new Float64Array(NT + 1);
+  for (let i = 1; i <= NT; i++) a[i] = a[i - 1] + vfn((i - 0.5) * DT) * DT;
+  return a;
+}
+function sample(a, t) {
+  const x = clamp(t / DT, 0, NT - 1), i = Math.floor(x);
+  return lerp(a[i], a[i + 1], x - i);
+}
+const vGround = t => 1.6 * 2 ** Math.min(mSmooth(t), 10.5);                 // world units / s on the road
+const vCruise = t => { const m = stageAt(t).m; return m < 28 ? 35 : m < 35 ? 320 : m < 48 ? 650 : 1300; };
+const legHz = t => t < T_ORBIT ? Math.min(1.5 * 1.33 ** mSmooth(t), 11) : 11;
+const DG = integrate(vGround), DS = integrate(t => t < T_CRUISE ? 0 : lerp(35, vCruise(t), 1)), PH = integrate(t => 2 * Math.PI * legHz(t));
+const dG = t => sample(DG, t), dS = t => sample(DS, t), phase = t => sample(PH, t);
+
+/* ---------- the shout clip ---------- */
+const SHOUT_B64 = "__SHOUT_B64__";
+let SHOUT_BUF = null, SHOUT_REV = null, SHOUT_ENV = null, SHOUT_DUR = 1.33;
+const SHOUTS = [];
+for (const s of STAGES) {
+  if (s.m === 64) continue;                                         // lost in space: no shout, just vibes
+  const mode = s.m >= 28 ? 'reverse' : (s.m === 9 || s.m === 10) ? 'behind' : 'normal';
+  const rate = s.m >= 28 ? 1.3 : 1 + 0.03 * Math.min(s.m, 13);
+  SHOUTS.push({ t: s.start + 0.05, m: s.m, rate, mode });
+}
+const shoutLen = sh => SHOUT_DUR / sh.rate;
+function shoutAt(t) {
+  for (let i = SHOUTS.length - 1; i >= 0; i--) { const sh = SHOUTS[i]; if (t >= sh.t) return t < sh.t + shoutLen(sh) ? sh : null; }
+  return null;
+}
+function shoutEnv(t) {
+  const sh = shoutAt(t); if (!sh || !SHOUT_ENV) return 0;
+  let i = Math.floor((t - sh.t) * sh.rate * 100);
+  if (sh.mode === 'reverse') i = SHOUT_ENV.length - 1 - i;
+  return SHOUT_ENV[clamp(i, 0, SHOUT_ENV.length - 1)] || 0;
+}
+async function loadShout() {
+  const bytes = Uint8Array.from(atob(SHOUT_B64), c => c.charCodeAt(0));
+  const oc = new OfflineAudioContext(1, 1, 48000);
+  SHOUT_BUF = await oc.decodeAudioData(bytes.buffer);
+  SHOUT_DUR = SHOUT_BUF.duration;
+  SHOUT_REV = oc.createBuffer(SHOUT_BUF.numberOfChannels, SHOUT_BUF.length, SHOUT_BUF.sampleRate);
+  for (let c = 0; c < SHOUT_BUF.numberOfChannels; c++) SHOUT_REV.getChannelData(c).set(SHOUT_BUF.getChannelData(c).slice().reverse());
+  const d = SHOUT_BUF.getChannelData(0), w = Math.floor(SHOUT_BUF.sampleRate / 100);
+  const env = []; let mx = 0;
+  for (let i = 0; i < d.length; i += w) { let a = 0; for (let j = i; j < Math.min(i + w, d.length); j++) a += d[j] * d[j]; const r = Math.sqrt(a / w); env.push(r); mx = Math.max(mx, r); }
+  SHOUT_ENV = env.map(v => Math.pow(v / mx, 0.6));
+}
+const shoutReady = loadShout();
+
+/* =====================  renderer  ===================== */
+const out = document.getElementById('out');
+const ctx = out.getContext('2d');
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(1);
+renderer.setSize(W, H, false);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+const matCache = {};
+const M = c => matCache[c] ??= new THREE.MeshStandardMaterial({ color: c, roughness: 0.85, flatShading: true });
+
+const G = {
+  leg: new THREE.BoxGeometry(0.17, 0.75, 0.2).translate(0, -0.375, 0),
+  arm: new THREE.CapsuleGeometry(0.07, 0.42, 3, 6).translate(0, -0.28, 0),
+  body: new THREE.CapsuleGeometry(0.25, 0.45, 4, 8),
+  head: new THREE.IcosahedronGeometry(0.23, 1),
+  eye: new THREE.SphereGeometry(0.04, 8, 6),
+  mouth: new THREE.SphereGeometry(0.065, 12, 8),
+};
+function makePerson(shirt, pants, skin) {
+  const g = new THREE.Group();
+  const add = (geo, mat, x, y, z, parent = g) => {
+    const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); m.castShadow = true; parent.add(m); return m;
+  };
+  const pivot = (x, y) => { const p = new THREE.Group(); p.position.set(x, y, 0); g.add(p); return p; };
+  const hipL = pivot(-0.11, 0.78), hipR = pivot(0.11, 0.78);
+  add(G.leg, M(pants), 0, 0, 0, hipL); add(G.leg, M(pants), 0, 0, 0, hipR);
+  add(G.body, M(shirt), 0, 1.12, 0);
+  const shL = pivot(-0.33, 1.38), shR = pivot(0.33, 1.38);
+  add(G.arm, M(shirt), 0, 0, 0, shL); add(G.arm, M(shirt), 0, 0, 0, shR);
+  const head = add(G.head, M(skin), 0, 1.66, 0);
+  add(G.eye, M(0x111111), -0.08, 0.05, 0.2, head); add(G.eye, M(0x111111), 0.08, 0.05, 0.2, head);
+  const mouth = add(G.mouth, M(0x2a0a0a), 0, -0.08, 0.2, head);
+  mouth.scale.set(1, 0.45, 0.45);
+  return { g, hipL, hipR, shL, shR, head, mouth };
+}
+// runner wrapper: inner person faces +x, outer group leans forward
+function makeRunner() {
+  const p = makePerson(0xff6b2c, 0x1d3557, 0xf1c27d);
+  p.g.rotation.y = Math.PI / 2;
+  const outer = new THREE.Group(); outer.add(p.g);
+  return { ...p, outer };
+}
+function poseRunner(r, t, lean, env) {
+  const ph = phase(t);
+  const s = Math.sin(ph), amp = 0.9;
+  r.hipL.rotation.x = s * amp; r.hipR.rotation.x = -s * amp;
+  r.shL.rotation.x = -s * 0.9; r.shR.rotation.x = s * 0.9;
+  r.shL.rotation.z = -0.15; r.shR.rotation.z = 0.15;
+  r.outer.rotation.z = -lean;
+  r.outer.position.y = Math.abs(Math.cos(ph)) * 0.08;
+  r.mouth.scale.set(1 + 1.2 * env, 0.3 + 2.0 * env, 0.45);
+  r.head.rotation.x = -0.25 * env;
+}
+const glowTex = (() => {
+  const c = document.createElement('canvas'); c.width = c.height = 64;
+  const x = c.getContext('2d'), g = x.createRadialGradient(32, 32, 0, 32, 32, 32);
+  g.addColorStop(0, 'rgba(255,255,255,1)'); g.addColorStop(0.35, 'rgba(255,255,255,0.55)'); g.addColorStop(1, 'rgba(255,255,255,0)');
+  x.fillStyle = g; x.fillRect(0, 0, 64, 64);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+})();
+const glowSprite = (color, size) => {
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTex, color, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true }));
+  s.scale.setScalar(size); return s;
+};
+
+/* =====================  chapter 1: the road  ===================== */
+const ground = new THREE.Scene();
+const SKY = new THREE.Color(0x8ecbff);
+ground.background = SKY.clone();
+ground.fog = new THREE.Fog(SKY.clone(), 60, 260);
+const camG = new THREE.PerspectiveCamera(50, W / H, 0.1, 600);
+const hemi = new THREE.HemisphereLight(0xdff0ff, 0x5a7a4a, 1.15); ground.add(hemi);
+const sun = new THREE.DirectionalLight(0xfff2dd, 2.3);
+sun.position.set(10, 26, 14); sun.target.position.set(0, 0, -4); sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -30, right: 30, top: 30, bottom: -30, near: 1, far: 90 });
+sun.shadow.bias = -0.0006;
+ground.add(sun, sun.target);
+{
+  const g = new THREE.Mesh(new THREE.PlaneGeometry(2000, 2000), M(0x7cc46b));
+  g.rotation.x = -Math.PI / 2; g.receiveShadow = true; ground.add(g);
+  const strip = (w, z, c, y) => {
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(2000, w), M(c));
+    m.rotation.x = -Math.PI / 2; m.position.set(0, y, z); m.receiveShadow = true; ground.add(m);
+  };
+  strip(5.6, -1.2, 0x50555c, 0.012);
+  strip(1.4, -4.7, 0xc9c1ae, 0.01);
+}
+const runner = makeRunner();
+ground.add(runner.outer);
+const wrapR = (x, span, back = 0.35) => ((x + span * back) % span + span) % span - span * back;
+
+// scrolling props: each has a home x and a wrap span
+const props = [];
+function addProp(obj, x, span) { ground.add(obj); props.push({ obj, x, span }); }
+{
+  const r = rng(11);
+  const dashG = new THREE.PlaneGeometry(1.8, 0.18).rotateX(-Math.PI / 2);
+  for (let i = 0; i < 40; i++) { const d = new THREE.Mesh(dashG, M(0xf2f2f2)); d.position.set(0, 0.016, -1.2); addProp(d, i * 4, 160); }
+  const trunkG = new THREE.CylinderGeometry(0.12, 0.18, 1.3, 6).translate(0, 0.65, 0);
+  const leafA = new THREE.IcosahedronGeometry(0.95, 0).translate(0, 1.8, 0);
+  const leafB = new THREE.IcosahedronGeometry(0.65, 0).translate(0, 2.55, 0);
+  for (let i = 0; i < 46; i++) {
+    const g = new THREE.Group();
+    const mk = (geo, c) => { const m = new THREE.Mesh(geo, M(c)); m.castShadow = true; g.add(m); };
+    mk(trunkG, 0x7a5230); mk(leafA, r() < 0.5 ? 0x3f9b4f : 0x4caf50); mk(leafB, 0x5cbf60);
+    g.scale.setScalar(0.9 + r() * 0.9);
+    const near = i % 5 === 0;
+    g.position.set(0, 0, near ? 4 + r() * 3 : -7 - r() * 12);
+    addProp(g, r() * 240, 240);
+  }
+  const poleG = new THREE.CylinderGeometry(0.06, 0.08, 4, 6).translate(0, 2, 0);
+  const lampG = new THREE.BoxGeometry(0.7, 0.12, 0.25).translate(0.3, 4, 0);
+  for (let i = 0; i < 20; i++) {
+    const g = new THREE.Group();
+    g.add(new THREE.Mesh(poleG, M(0x3b3b44)), new THREE.Mesh(lampG, M(0x3b3b44)));
+    g.children.forEach(m => m.castShadow = true);
+    g.position.set(0, 0, -5.5); g.rotation.y = Math.PI / 2;
+    addProp(g, i * 12, 240);
+  }
+  const COLORS = [0xf4e1c1, 0xe8b4a0, 0xb8c4d6, 0xd8d0f0, 0xf2c57c, 0xc9e4ca];
+  for (let i = 0; i < 12; i++) {
+    const w = 5 + r() * 4, h = 4 + r() * 6, d = 5;
+    const g = new THREE.Group();
+    const b = new THREE.Mesh(new THREE.BoxGeometry(w, h, d).translate(0, h / 2, 0), M(COLORS[i % 6]));
+    const roof = new THREE.Mesh(new THREE.ConeGeometry(w * 0.75, 2.4, 4).rotateY(Math.PI / 4).translate(0, h + 1.2, 0), M(0xa0523d));
+    b.castShadow = roof.castShadow = true; g.add(b, roof);
+    g.position.set(0, 0, -24 - r() * 12);
+    addProp(g, i * 26 + r() * 8, 312);
+  }
+  for (let i = 0; i < 9; i++) {
+    const m = new THREE.Mesh(new THREE.ConeGeometry(40 + r() * 30, 50 + r() * 40, 5), M(r() < 0.5 ? 0x6f8fa8 : 0x7f9cb3));
+    m.position.set(0, 20, -180 - r() * 40);
+    addProp(m, i * 110, 990);
+  }
+  const cg = new THREE.IcosahedronGeometry(1, 1);
+  const cm = new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0x666666, flatShading: true, roughness: 1 });
+  for (let i = 0; i < 8; i++) {
+    const g = new THREE.Group();
+    for (let j = 0; j < 4; j++) { const s = new THREE.Mesh(cg, cm); const sc = 2 + r() * 2; s.scale.set(sc, sc * 0.7, sc); s.position.set(j * 2.4, r(), r()); g.add(s); }
+    g.position.set(0, 26 + r() * 8, -50 - r() * 40);
+    addProp(g, i * 60, 480);
+  }
+}
+// grass tufts for a sense of speed on the ground
+const TUFTS = 700;
+const tuftMesh = new THREE.InstancedMesh(new THREE.ConeGeometry(0.08, 0.35, 4).translate(0, 0.17, 0), M(0x5aa64e), TUFTS);
+const tuftData = [];
+{ const r = rng(22); for (let i = 0; i < TUFTS; i++) { let z = -30 + r() * 40; if (z > -4.2 && z < 1.8) z += r() < 0.5 ? -6 : 6; tuftData.push({ x: r() * 200, z }); } }
+ground.add(tuftMesh);
+// pedestrians on the sidewalk
+const peds = [];
+{
+  const r = rng(31);
+  const SH = [0x4ea8de, 0x80ed99, 0xffd166, 0xef476f, 0x9b5de5, 0x06d6a0, 0x2a9d8f];
+  for (let i = 0; i < 24; i++) {
+    const p = makePerson(SH[i % SH.length], 0x333333, [0xf1c27d, 0xc68642, 0x8d5524, 0xffdbac][i % 4]);
+    p.g.rotation.y = Math.PI / 2; p.g.position.z = -4.7;
+    ground.add(p.g);
+    peds.push({ ...p, x0: i * 11 + r() * 4, ph: r() * 6 });
+  }
+}
+const pedX = (p, t) => wrapR(p.x0 + 1.4 * t - dG(t), 264, 0.3);
+// cars: they drive at 25.6 u/s, exactly minute-4 runner speed
+const cars = [];
+{
+  const COLS = [0xe63946, 0x457b9d, 0xffb703, 0x2a9d8f];
+  const bodyG = new THREE.BoxGeometry(3.6, 0.8, 1.7).translate(0, 0.7, 0);
+  const cabG = new THREE.BoxGeometry(2, 0.65, 1.5).translate(-0.2, 1.42, 0);
+  const wheelG = new THREE.CylinderGeometry(0.36, 0.36, 0.3, 12).rotateX(Math.PI / 2);
+  for (let i = 0; i < 4; i++) {
+    const g = new THREE.Group();
+    const mk = (geo, mat, x = 0, y = 0, z = 0) => { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); m.castShadow = true; g.add(m); return m; };
+    mk(bodyG, M(COLS[i])); mk(cabG, M(0x22303c));
+    for (const [x, z] of [[1.15, 0.85], [1.15, -0.85], [-1.15, 0.85], [-1.15, -0.85]]) mk(wheelG, M(0x161616), x, 0.36, z);
+    g.position.z = -2.4; ground.add(g);
+    cars.push({ g, x0: 14 + i * 95 });
+  }
+}
+const CAR_V = 25.6;
+const carX = (c, t) => wrapR(c.x0 + CAR_V * t - dG(t), 380, 0.3);
+// jet plane
+const plane = new THREE.Group();
+{
+  const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.9, 9, 4, 10).rotateZ(Math.PI / 2), M(0xf2f4f7));
+  const wing = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.18, 12), M(0xd5dbe3));
+  const tail = new THREE.Mesh(new THREE.BoxGeometry(1.6, 2.4, 0.2).translate(-4.6, 1.4, 0), M(0xe63946));
+  const stab = new THREE.Mesh(new THREE.BoxGeometry(1.2, 0.14, 4.2).translate(-4.8, 0.2, 0), M(0xd5dbe3));
+  plane.add(body, wing, tail, stab);
+  plane.children.forEach(m => m.castShadow = true);
+  plane.position.set(0, 15, -24); plane.visible = false; ground.add(plane);
+}
+const PLANE_V = 280;
+const planeX = t => -70 + PLANE_V * (t - st(7)) - (dG(t) - dG(st(7)));
+// speed lines
+const SPEEDL = 70;
+const speedLines = [];
+{
+  const r = rng(44);
+  const geo = new THREE.BoxGeometry(1, 0.025, 0.025);
+  for (let i = 0; i < SPEEDL; i++) {
+    const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0, depthWrite: false }));
+    const z = -8 + r() * 13;
+    m.position.set(0, 0.2 + r() * 4, z > 1.3 && z < 3 ? z + 2 : z);
+    ground.add(m);
+    speedLines.push({ m, x0: r() * 140 });
+  }
+}
+// sonic boom: vapor cone + shock ring
+const vapor = new THREE.Mesh(new THREE.ConeGeometry(1.7, 3.4, 40, 1, true).rotateZ(-Math.PI / 2),
+  new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide }));
+vapor.position.set(-0.6, 1.1, 0);
+const shockRing = new THREE.Mesh(new THREE.TorusGeometry(1, 0.08, 8, 64).rotateY(Math.PI / 2),
+  new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0, depthWrite: false }));
+shockRing.position.set(0, 1.1, 0);
+ground.add(vapor, shockRing);
+// shoe fire
+const FIRE_N = 46;
+const fire = Array.from({ length: FIRE_N }, () => { const s = glowSprite(0xff7a1a, 0.5); s.visible = false; ground.add(s); return s; });
+
+const CAM_G = [
+  [0, [-3.2, 1.9, 5.2], [0.8, 1.2, 0]],
+  [st(3), [-4.2, 2.1, 6.4], [1.4, 1.1, 0]],
+  [st(6), [-5.2, 2.5, 7.6], [2.0, 1.0, -0.5]],
+  [st(8), [-4.6, 2.0, 6.6], [2.0, 1.1, -0.5]],
+  [T_ORBIT, [-4.0, 1.7, 5.8], [2.0, 1.2, -0.5]],
+];
+function pathAt(keys, t) {
+  let i = 0; while (i < keys.length - 2 && t >= keys[i + 1][0]) i++;
+  const [t0, p0, l0] = keys[i], [t1, p1, l1] = keys[i + 1];
+  const k = smooth((t - t0) / (t1 - t0));
+  return [p0.map((v, j) => lerp(v, p1[j], k)), l0.map((v, j) => lerp(v, l1[j], k))];
+}
+
+/* =====================  chapter 2+: space (orbit, cruise, galaxy)  ===================== */
+const space = new THREE.Scene();
+space.background = new THREE.Color(0x03040c);
+const camS = new THREE.PerspectiveCamera(50, W / H, 0.1, 4000);
+space.add(new THREE.AmbientLight(0xffffff, 0.3));
+const sunS = new THREE.DirectionalLight(0xffffff, 2.6); sunS.position.set(-20, 12, 25); space.add(sunS);
+const starsFar = (() => {
+  const r = rng(5150), n = 1800, pos = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) {
+    const u = r() * 2 - 1, a = r() * Math.PI * 2, s = Math.sqrt(1 - u * u);
+    pos.set([Math.cos(a) * s * 1500, u * 1500, Math.sin(a) * s * 1500], i * 3);
+  }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  const p = new THREE.Points(g, new THREE.PointsMaterial({ color: 0xffffff, size: 2.2, sizeAttenuation: false }));
+  space.add(p); return p;
+})();
+
+// --- orbit: Earth with a fiery dot lapping it ---
+const R_E = 10;
+const orbitGroup = new THREE.Group(); space.add(orbitGroup);
+function hash3(x, y, z) { const s = Math.sin(x * 127.1 + y * 311.7 + z * 74.7) * 43758.5453; return s - Math.floor(s); }
+function vnoise(x, y, z) {
+  const xi = Math.floor(x), yi = Math.floor(y), zi = Math.floor(z);
+  const f = v => v * v * (3 - 2 * v), xf = f(x - xi), yf = f(y - yi), zf = f(z - zi);
+  let v = 0;
+  for (let a = 0; a < 2; a++) for (let b = 0; b < 2; b++) for (let c = 0; c < 2; c++)
+    v += hash3(xi + a, yi + b, zi + c) * (a ? xf : 1 - xf) * (b ? yf : 1 - yf) * (c ? zf : 1 - zf);
+  return v;
+}
+const fbm = (x, y, z) => vnoise(x, y, z) * 0.55 + vnoise(x * 2.1, y * 2.1, z * 2.1) * 0.3 + vnoise(x * 4.3, y * 4.3, z * 4.3) * 0.15;
+const earth = new THREE.Group(); orbitGroup.add(earth);
+{
+  const geo = new THREE.IcosahedronGeometry(R_E, 18);
+  const p = geo.attributes.position, col = new Float32Array(p.count * 3);
+  const c = new THREE.Color(), v = new THREE.Vector3();
+  for (let i = 0; i < p.count; i += 3) {
+    v.set(0, 0, 0);
+    for (let k = 0; k < 3; k++) v.x += p.getX(i + k) / 3, v.y += p.getY(i + k) / 3, v.z += p.getZ(i + k) / 3;
+    const n = fbm(v.x * 0.17 + 3, v.y * 0.17, v.z * 0.17);
+    if (Math.abs(v.y) > R_E * 0.88) c.set(0xf4f7fb);
+    else if (n > 0.52) c.set(n > 0.6 ? 0x8a7a4a : 0x4f9a44);
+    else c.set(n > 0.48 ? 0x3a86c8 : 0x1f5fa8);
+    for (let k = 0; k < 3; k++) col.set([c.r, c.g, c.b], (i + k) * 3);
+  }
+  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  earth.add(new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ vertexColors: true, flatShading: true, roughness: 0.9 })));
+  earth.add(new THREE.Mesh(new THREE.SphereGeometry(R_E * 1.06, 48, 32),
+    new THREE.MeshBasicMaterial({ color: 0x7ec8ff, transparent: true, opacity: 0.2, blending: THREE.AdditiveBlending, depthWrite: false })));
+}
+const PATH_N = new THREE.Vector3(0.25, 1, 0.35).normalize();
+const PATH_U = new THREE.Vector3(1, 0, 0).cross(PATH_N).normalize().cross(PATH_N).negate().normalize();
+const PATH_V = PATH_N.clone().cross(PATH_U).normalize();
+// angular speed: lap every 2.0s at minute 11, 1.0s at 12, then spiral out at 13
+const omega = t => { const m = stageAt(t).m; return m <= 11 ? 2 * Math.PI / 2.0 : 2 * Math.PI / 1.0; };
+const ANG = integrate(t => t < T_ORBIT ? 0 : omega(t));
+function orbitPos(t, v = new THREE.Vector3()) {
+  const a = sample(ANG, t) + 2.2;
+  let r = R_E * 1.03;
+  if (t > T_LAUNCH) r *= Math.exp(1.25 * (t - T_LAUNCH) ** 1.3);
+  return v.copy(PATH_U).multiplyScalar(Math.cos(a) * r).addScaledVector(PATH_V, Math.sin(a) * r);
+}
+const dot = glowSprite(0xffb347, 2.2); orbitGroup.add(dot);
+const TRAIL_N = 110;
+const trailGeo = new THREE.BufferGeometry();
+trailGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(TRAIL_N * 3), 3));
+{
+  const c = new Float32Array(TRAIL_N * 3);
+  for (let i = 0; i < TRAIL_N; i++) { const k = 1 - i / TRAIL_N; c.set([1 * k, 0.55 * k * k, 0.1 * k * k], i * 3); }
+  trailGeo.setAttribute('color', new THREE.BufferAttribute(c, 3));
+}
+const trail = new THREE.Line(trailGeo, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
+orbitGroup.add(trail);
+
+// --- cruise: runner in space with streaking stars + flybys ---
+const cruiseGroup = new THREE.Group(); space.add(cruiseGroup);
+const runner2 = makeRunner(); cruiseGroup.add(runner2.outer);
+const aura = glowSprite(0xff9a3c, 5); aura.position.set(-0.3, 1.1, -0.2); cruiseGroup.add(aura);
+const plasma = new THREE.Mesh(new THREE.ConeGeometry(0.9, 9, 24, 1, true).rotateZ(Math.PI / 2).translate(-4.8, 0, 0),
+  new THREE.MeshBasicMaterial({ color: 0xff9a3c, transparent: true, opacity: 0.25, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }));
+plasma.position.set(0, 1.1, 0); cruiseGroup.add(plasma);
+const STAR_N = 1400;
+const starBase = new Float32Array(STAR_N * 3);
+{ const r = rng(61); for (let i = 0; i < STAR_N; i++) starBase.set([r() * 400, -90 + r() * 180, -160 + r() * 190], i * 3); }
+const starGeo = new THREE.BufferGeometry();
+starGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(STAR_N * 6), 3));
+const starMat = new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.9 });
+const starLines = new THREE.LineSegments(starGeo, starMat); cruiseGroup.add(starLines);
+const moon = new THREE.Mesh(new THREE.IcosahedronGeometry(14, 4), M(0xb9b9bf)); moon.position.set(0, -6, -45); cruiseGroup.add(moon);
+const neptune = new THREE.Group();
+{
+  neptune.add(new THREE.Mesh(new THREE.IcosahedronGeometry(16, 4), M(0x3f6fd8)));
+  neptune.add(new THREE.Mesh(new THREE.SphereGeometry(16.8, 32, 20), new THREE.MeshBasicMaterial({ color: 0x7fb0ff, transparent: true, opacity: 0.15, blending: THREE.AdditiveBlending, depthWrite: false })));
+  neptune.position.set(0, 8, -60); cruiseGroup.add(neptune);
+}
+const starObj = new THREE.Group();
+{
+  starObj.add(new THREE.Mesh(new THREE.SphereGeometry(10, 32, 20), new THREE.MeshBasicMaterial({ color: 0xfff4d6 })));
+  starObj.add(glowSprite(0xffd27a, 80));
+  starObj.position.set(0, -4, -80); cruiseGroup.add(starObj);
+}
+const ftlRing = new THREE.Mesh(new THREE.TorusGeometry(1, 0.05, 8, 96).rotateY(Math.PI / 2),
+  new THREE.MeshBasicMaterial({ color: 0x9fe8ff, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false }));
+ftlRing.position.set(0.5, 1.1, 0); cruiseGroup.add(ftlRing);
+
+// --- galaxy ---
+const galaxyGroup = new THREE.Group(); space.add(galaxyGroup);
+const galaxy = new THREE.Group(); galaxy.rotation.x = 0.95; galaxyGroup.add(galaxy);
+{
+  const r = rng(777), n = 26000, pos = new Float32Array(n * 3), col = new Float32Array(n * 3);
+  const gauss = () => (r() + r() + r() - 1.5) * 0.8;
+  const c = new THREE.Color(), cCore = new THREE.Color(0xffe2a8), cArm = new THREE.Color(0x8fb6ff);
+  for (let i = 0; i < n; i++) {
+    const arm = i % 2, rad = 3 + 62 * Math.pow(r(), 0.8);
+    const th = rad * 0.11 + arm * Math.PI + gauss() * (0.5 - rad / 160);
+    const thick = 2.2 * Math.exp(-rad / 25);
+    pos.set([Math.cos(th) * rad + gauss() * 2.2, gauss() * thick, Math.sin(th) * rad + gauss() * 2.2], i * 3);
+    c.copy(cCore).lerp(cArm, clamp(rad / 45)); if (r() < 0.05) c.set(0xff9fb0);
+    col.set([c.r, c.g, c.b], i * 3);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  galaxy.add(new THREE.Points(g, new THREE.PointsMaterial({ size: 1.6, sizeAttenuation: false, vertexColors: true, transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending, depthWrite: false })));
+  galaxy.add(glowSprite(0xffd9a0, 38));
+}
+const G_P0 = new THREE.Vector3(-78, 0, 12), G_P1 = new THREE.Vector3(78, 0, -8), G_P2 = new THREE.Vector3(150, 0, -18);
+function galPos(t, v = new THREE.Vector3()) {
+  const a = t - T_GAL;
+  if (a < 0.3) return v.copy(G_P0);
+  if (a < 2.8) return v.copy(G_P0).lerp(G_P1, (a - 0.3) / 2.5);
+  const k = 1 - Math.exp(-(a - 2.8) * 1.4);
+  return v.copy(G_P1).lerp(G_P2, k);
+}
+const galDot = glowSprite(0xffb347, 5); galaxy.add(galDot);
+const galTrailGeo = new THREE.BufferGeometry();
+galTrailGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(TRAIL_N * 3), 3));
+galTrailGeo.setAttribute('color', trailGeo.attributes.color.clone());
+const galTrail = new THREE.Line(galTrailGeo, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
+galaxy.add(galTrail);
+const HOME = new THREE.Vector3(30, 0, 22);   // somewhere in an arm
+
+/* =====================  per-frame update  ===================== */
+const tmpV = new THREE.Vector3(), m4 = new THREE.Matrix4(), qI = new THREE.Quaternion(), ONE = new THREE.Vector3(1, 1, 1);
+const chapter = t => t < T_ORBIT ? 'ground' : t < T_CRUISE ? 'orbit' : t < T_GAL ? 'cruise' : 'galaxy';
+
+function updateGround(t) {
+  const m = mSmooth(t), v = vGround(t), D = dG(t);
+  const env = shoutEnv(t);
+  poseRunner(runner, t, 0.05 + 0.35 * smooth((m - 2) / 6), env);
+
+  for (const p of props) p.obj.position.x = wrapR(p.x - D, p.span);
+  const dashOn = v < 160;
+  props.forEach(p => { if (p.obj.geometry && p.obj.position.y < 0.02 && p.obj.position.z === -1.2) p.obj.visible = dashOn; });
+  tuftData.forEach((d, i) => { m4.compose(tmpV.set(wrapR(d.x - D, 200, 0.4), 0, d.z), qI, ONE); tuftMesh.setMatrixAt(i, m4); });
+  tuftMesh.instanceMatrix.needsUpdate = true;
+
+  for (const p of peds) {
+    const x = pedX(p, t);
+    p.g.position.x = x;
+    p.g.visible = t < T_BOOM;
+    const s = Math.sin(t * 7 + p.ph) * 0.5;
+    p.hipL.rotation.x = s; p.hipR.rotation.x = -s; p.shL.rotation.x = -s * 0.8; p.shR.rotation.x = s * 0.8;
+    // they spin around to look as he blasts past
+    const look = smooth((1.5 - Math.abs(x)) / 1.5) * smooth((m - 1.5) / 1);
+    p.g.rotation.y = Math.PI / 2 + look * Math.PI * 0.8;
+  }
+  for (const c of cars) { c.g.position.x = carX(c, t); c.g.visible = t < T_BOOM + 0.2; }
+  plane.visible = t > st(7) && t < st(9) + 0.5;
+  if (plane.visible) plane.position.x = planeX(t);
+
+  const sl = smooth((m - 4.5) / 2.5);
+  for (const s of speedLines) {
+    s.m.position.x = wrapR(s.x0 - D * 1.2, 140, 0.5);
+    s.m.scale.x = clamp(v * 0.05, 0.5, 40);
+    s.m.material.opacity = 0.55 * sl;
+  }
+
+  // sonic boom
+  const ba = t - T_BOOM;
+  vapor.visible = ba > -0.15 && ba < 1.6;
+  vapor.material.opacity = 0.55 * smooth((ba + 0.15) / 0.15) * (1 - smooth((ba - 0.6) / 1));
+  vapor.scale.set(1 + 0.1 * Math.sin(t * 40), 1, 1);
+  shockRing.visible = ba > 0 && ba < 1.2;
+  shockRing.scale.setScalar(1 + ba * 40); shockRing.position.x = -ba * 25;
+  shockRing.material.opacity = 0.7 * (1 - ba / 1.2);
+
+  // shoe fire
+  const fa = t - T_FIRE;
+  const heat = smooth(fa / 0.6);
+  M(0xff6b2c).emissive.setRGB(heat * 0.6, heat * 0.18, 0);
+  const kNow = Math.floor(Math.max(0, fa) / 0.025);
+  fire.forEach((s, j) => {
+    const k = kNow - j, age = fa - k * 0.025;
+    s.visible = fa > 0 && k >= 0 && age < 0.55;
+    if (!s.visible) return;
+    const side = k % 2 ? 0.12 : -0.12, h = hash3(k, 1, 2);
+    s.position.set(-age * 14 - 0.1, 0.12 + age * 1.6 + h * 0.3, side + (h - 0.5) * 0.4);
+    s.scale.setScalar(0.65 * (1 - age / 0.55) + 0.15);
+    s.material.color.setRGB(1, 0.5 * (1 - age / 0.55) + 0.1, 0.05);
+  });
+
+  // camera: chase cam with fov punch + shake
+  const [p, l] = pathAt(CAM_G, t);
+  const A = 0.02 * smooth((m - 5) / 3) + (ba > 0 ? 0.35 * Math.exp(-ba * 2.5) : 0) + 0.04 * heat;
+  camG.position.set(p[0] + A * Math.sin(t * 37), p[1] + A * Math.sin(t * 29 + 1), p[2] + A * Math.sin(t * 23));
+  camG.lookAt(l[0], l[1], l[2]);
+  camG.fov = 50 + 22 * smooth((m - 3) / 6) + (ba > 0 && ba < 0.4 ? 8 * (1 - ba / 0.4) : 0);
+  camG.updateProjectionMatrix();
+  const sky = SKY.clone().lerp(new THREE.Color(0xffb36b), 0.35 * heat);
+  ground.background.copy(sky); ground.fog.color.copy(sky);
+}
+
+function updateSpace(t) {
+  const ch = chapter(t);
+  orbitGroup.visible = ch === 'orbit';
+  cruiseGroup.visible = ch === 'cruise';
+  galaxyGroup.visible = ch === 'galaxy';
+  starsFar.visible = ch !== 'cruise';
+
+  if (ch === 'orbit') {
+    earth.rotation.y = (t - T_ORBIT) * 0.08;
+    orbitPos(t, dot.position);
+    const pos = trailGeo.attributes.position;
+    for (let i = 0; i < TRAIL_N; i++) { orbitPos(Math.max(T_ORBIT, t - i * 0.009), tmpV); pos.setXYZ(i, tmpV.x, tmpV.y, tmpV.z); }
+    pos.needsUpdate = true;
+    const la = Math.max(0, t - T_LAUNCH);
+    const d = 58 + la * la * 9;
+    camS.position.set(6, 9 + la * 3, d);
+    camS.lookAt(0, -5 + la * 1.5, 0);
+  }
+  if (ch === 'cruise') {
+    const ca = t - T_CRUISE, Ds = dS(t);
+    const ftl = smooth((t - T_FTL) / 0.4);
+    poseRunner(runner2, t, 0.45, shoutEnv(t));
+    const streak = clamp(vCruise(t) * 0.06, 1.5, 70);
+    const pos = starGeo.attributes.position;
+    for (let i = 0; i < STAR_N; i++) {
+      const x = wrapR(starBase[i * 3] - Ds, 400, 0.5), y = starBase[i * 3 + 1], z = starBase[i * 3 + 2];
+      pos.setXYZ(i * 2, x, y, z); pos.setXYZ(i * 2 + 1, x + streak, y, z);
+    }
+    pos.needsUpdate = true;
+    starMat.color.setRGB(lerp(1, 0.55, ftl), lerp(1, 0.85, ftl), 1);
+    aura.material.color.set(ftl > 0.5 ? 0x7df9ff : 0xff9a3c); aura.scale.setScalar(4 + 3 * ftl + Math.sin(t * 20) * 0.3);
+    plasma.material.color.set(ftl > 0.5 ? 0x7df9ff : 0xff9a3c); plasma.scale.set(1 + ftl * 1.8, 1, 1);
+    const fr = t - T_FTL;
+    ftlRing.visible = fr > 0 && fr < 1;
+    ftlRing.scale.setScalar(1 + fr * 30); ftlRing.material.opacity = 0.9 * (1 - fr);
+    const fly = (obj, m, speed, x0) => { const a = t - st(m); obj.visible = a > -0.5 && a < stage(m).dur + 0.5; obj.position.x = x0 - a * speed; };
+    fly(moon, 22, 75, 125); fly(neptune, 35, 95, 150); fly(starObj, 48, 110, 175);
+    camS.position.set(-3.4 + Math.sin(t * 31) * 0.03 * ftl, 1.7 + Math.sin(t * 27) * 0.03 * ftl, 6.2);
+    camS.lookAt(0.8, 0.6, 0);
+    camS.fov = 50 + 18 * ftl; camS.updateProjectionMatrix();
+  } else { camS.fov = 50; camS.updateProjectionMatrix(); }
+  if (ch === 'galaxy') {
+    const a = t - T_GAL;
+    galaxy.rotation.y = a * 0.03;
+    galPos(t, galDot.position);
+    const pos = galTrailGeo.attributes.position;
+    for (let i = 0; i < TRAIL_N; i++) { galPos(Math.max(T_GAL, t - i * 0.02), tmpV); pos.setXYZ(i, tmpV.x, tmpV.y, tmpV.z); }
+    pos.needsUpdate = true;
+    const k = smooth((a - 3) / 3);
+    camS.position.set(lerp(0, 30, k), lerp(70, 120, k), lerp(130, 260, k));
+    camS.lookAt(lerp(0, 40, k), lerp(-28, -40, k), 0);
+  }
+}
+
+/* =====================  2D overlay  ===================== */
+const F = "system-ui,-apple-system,'Segoe UI',Roboto,Ubuntu,'Noto Sans','DejaVu Sans',sans-serif";
+function txt(s, x, y, size, { weight = 800, color = '#fff', stroke = true, align = 'center', alpha = 1, maxW = 980 } = {}) {
+  ctx.save();
+  ctx.globalAlpha = clamp(alpha);
+  ctx.font = `${weight} ${size}px ${F}`;
+  const w = ctx.measureText(s).width;
+  if (w > maxW) { size = size * maxW / w; ctx.font = `${weight} ${size}px ${F}`; }
+  ctx.textAlign = align; ctx.textBaseline = 'middle'; ctx.lineJoin = 'round';
+  if (stroke) { ctx.lineWidth = size * 0.17; ctx.strokeStyle = 'rgba(0,0,0,0.85)'; ctx.strokeText(s, x, y); }
+  ctx.fillStyle = color; ctx.fillText(s, x, y);
+  ctx.restore();
+}
+const proj = new THREE.Vector3();
+function toScreen(v, cam) { proj.copy(v).project(cam); return proj.z > 1 ? null : [(proj.x + 1) / 2 * W, (1 - proj.y) / 2 * H]; }
+function bubble(text, x, y, alpha, pop) {
+  ctx.save();
+  ctx.globalAlpha = clamp(alpha);
+  ctx.font = `800 40px ${F}`;
+  const w = ctx.measureText(text).width + 44, h = 70;
+  const bx = clamp(x - w / 2, 130, W - 24 - w), by = y - h - 34, tx = clamp(x, bx + 30, bx + w - 30);
+  ctx.translate(x, y); ctx.scale(pop, pop); ctx.translate(-x, -y);
+  ctx.fillStyle = '#fff'; ctx.strokeStyle = '#111'; ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.roundRect(bx, by, w, h, 22); ctx.fill(); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(tx - 14, by + h - 2); ctx.lineTo(clamp(x, bx, bx + w), y - 6); ctx.lineTo(tx + 14, by + h - 2); ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.fillRect(tx - 12, by + h - 8, 24, 8);
+  ctx.fillStyle = '#111'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(text, bx + w / 2, by + h / 2 + 1);
+  ctx.restore();
+}
+function marker(s, label, alpha, color = '#ffd23f') {
+  ctx.save(); ctx.globalAlpha = clamp(alpha); ctx.strokeStyle = color; ctx.lineWidth = 6;
+  ctx.beginPath(); ctx.arc(s[0], s[1], 16, 0, Math.PI * 2); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(s[0] + 14, s[1] - 14); ctx.lineTo(s[0] + 100, s[1] - 100); ctx.stroke();
+  ctx.restore();
+  txt(label, s[0] + 110, s[1] - 128, 50, { weight: 900, color, alpha, align: 'left' });
+}
+// pedestrians that comment as he goes by
+const BUBBLES = [
+  { text: 'bro??', at: st(2) + 1.35, dur: 1.2 },
+  { text: 'IS HE RACING THAT CAR??', at: st(4) + 1.4, dur: 1.0 },
+].map(b => {
+  let best = null, bd = 1e9;
+  for (const p of peds) { const d = Math.abs(pedX(p, b.at) - 2.5); if (d < bd) { bd = d; best = p; } }
+  return { ...b, who: best };
+});
+
+// speed bar (log scale), left side
+const MX = 56, MY = 420, MW = 46, MH = 720, LOG_MAX = 20;
+const TICKS = [[5, 'walk'], [100, 'car'], [1235, 'sound'], [40270, 'escape'], [C_KMH, 'light']];
+function barColor(lg) {
+  const k = clamp(lg / 9.03);
+  if (lg > 9.03) return '#7df9ff';
+  const a = [61, 220, 132], b = [255, 210, 63], c = [255, 59, 59];
+  const [p, q, kk] = k < 0.5 ? [a, b, k * 2] : [b, c, (k - 0.5) * 2];
+  return `rgb(${p.map((v, i) => Math.round(lerp(v, q[i], kk))).join(',')})`;
+}
+const headPos = new THREE.Vector3();
+
+function drawHUD(t) {
+  const ch = chapter(t);
+  ctx.drawImage(renderer.domElement, 0, 0, W, H);
+
+  if (t >= T_FLASH) {
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H);
+    const a1 = smooth((t - T_MORAL) / 0.35), a2 = smooth((t - T_MORAL - 0.45) / 0.35);
+    txt('Moral of the story:', W / 2, 880 - (1 - a1) * 20, 64, { weight: 600, color: '#111', stroke: false, alpha: a1 });
+    txt('just take the bus.', W / 2, 990 - (1 - a2) * 20, 92, { weight: 900, color: '#111', stroke: false, alpha: a2 });
+    return;
+  }
+
+  // bubbles
+  if (ch === 'ground') for (const b of BUBBLES) {
+    const age = t - b.at; if (age < 0 || age > b.dur) continue;
+    b.who.head.getWorldPosition(headPos); headPos.y += 0.45;
+    const s = toScreen(headPos, camG); if (!s) continue;
+    bubble(b.text, s[0], s[1], 1 - smooth((age - b.dur + 0.2) / 0.2), 1 + 0.25 * Math.max(0, 1 - age / 0.12));
+  }
+  // markers
+  if (ch === 'orbit' && t < T_LAUNCH + 1.2) { const s = toScreen(dot.getWorldPosition(headPos), camS); if (s) marker(s, 'him', smooth((t - T_ORBIT - 0.3) / 0.3)); }
+  if (ch === 'galaxy') {
+    const s = toScreen(galDot.getWorldPosition(headPos), camS);
+    if (s) marker(s, 'him', smooth((t - T_GAL - 0.2) / 0.3));
+    if (t > st(64) + 0.6) {
+      headPos.copy(HOME); galaxy.localToWorld(headPos);
+      const h = toScreen(headPos, camS);
+      if (h) marker(h, 'home (somewhere)', smooth((t - st(64) - 0.6) / 0.4), '#7df9ff');
+    }
+  }
+
+  // title
+  txt('What if you got', W / 2, 190, 66, { weight: 800 });
+  txt('2× faster every minute?', W / 2, 268, 66, { weight: 800 });
+
+  // speed bar
+  const kmhS = 5 * 2 ** mSmooth(t), lg = Math.log10(kmhS);
+  ctx.save();
+  ctx.fillStyle = 'rgba(0,0,0,0.45)'; ctx.fillRect(MX, MY, MW, MH);
+  const k = clamp(lg / LOG_MAX);
+  ctx.fillStyle = barColor(lg); ctx.fillRect(MX, MY + MH * (1 - k), MW, MH * k);
+  ctx.lineWidth = 5; ctx.strokeStyle = '#fff'; ctx.strokeRect(MX, MY, MW, MH);
+  ctx.restore();
+  txt('km/h', MX + MW / 2 + 6, MY - 34, 30, { weight: 800 });
+  for (const [v, name] of TICKS) {
+    const y = MY + MH * (1 - Math.log10(v) / LOG_MAX);
+    ctx.fillStyle = '#fff'; ctx.fillRect(MX + MW, y - 2, 10, 4);
+    txt(name, MX + MW + 16, y, 26, { weight: 700, align: 'left', color: lg >= Math.log10(v) ? '#fff' : '#bbb' });
+  }
+
+  // BOMBOCLAT pop
+  const sh = shoutAt(t);
+  if (sh) {
+    const age = t - sh.t, len = shoutLen(sh);
+    const pop = 1 + 0.35 * Math.max(0, 1 - age / 0.12);
+    const fade = 1 - smooth((age - (len - 0.25)) / 0.25);
+    const rev = sh.mode === 'reverse';
+    const word = rev ? '!TALCOBMOB' : 'BOMBOCLAT!';
+    const color = rev ? '#7df9ff' : sh.m >= 13 ? '#ff9f1c' : '#ffd23f';
+    let x = W / 2, size = 120 * pop, y = 500;
+    if (sh.mode === 'behind') { x = W / 2 - Math.max(0, age - 0.15) * 1300; size = 100; }   // he outran his own voice
+    if (ch !== 'ground') y = 420;
+    ctx.save();
+    ctx.translate(x + Math.sin(t * 61) * 4, y);
+    ctx.rotate((SHOUTS.indexOf(sh) % 2 ? 1 : -1) * 0.06);
+    if (rev) ctx.scale(-1, 1);
+    txt(rev ? 'BOMBOCLAT!' : word, 0, 0, size, { weight: 900, color, alpha: fade, maxW: 900 * pop });
+    ctx.restore();
+  }
+
+  // captions
+  const s = stageAt(t);
+  const a = smooth((t - s.start) / 0.18), off = (1 - a) * 22;
+  txt(`Minute ${s.m}`, W / 2, 1190 + off, 56, { weight: 700, color: '#eee', alpha: a });
+  txt(fmtSpeed(s.kmh), W / 2, 1300 + off, s.kmh < 1e6 ? 140 : 104, { weight: 900, color: barColor(Math.log10(s.kmh)), alpha: a });
+  s.label.split('\n').forEach((line, i) => txt(line, W / 2, 1412 + i * 64 + off, 52, { weight: 700, alpha: a }));
+
+  // transitions
+  const flash = (t0, d, col = '255,255,255', peak = 1) => {
+    if (t < t0 || t > t0 + d) return;
+    ctx.fillStyle = `rgba(${col},${peak * (1 - smooth((t - t0) / d))})`; ctx.fillRect(0, 0, W, H);
+  };
+  flash(T_BOOM, 0.35, '255,255,255', 0.75);
+  flash(T_ORBIT, 0.6);
+  flash(T_CRUISE, 0.5);
+  flash(T_FTL, 0.4, '170,240,255', 0.9);
+  flash(T_GAL, 0.6);
+  if (t > T_ORBIT - 0.35 && t < T_ORBIT) { ctx.fillStyle = `rgba(255,255,255,${smooth((t - T_ORBIT + 0.35) / 0.35)})`; ctx.fillRect(0, 0, W, H); }
+  if (t > T_FLASH - 0.5) { ctx.fillStyle = `rgba(255,255,255,${smooth((t - T_FLASH + 0.5) / 0.5)})`; ctx.fillRect(0, 0, W, H); }
+}
+
+/* =====================  audio  ===================== */
+function noiseBuf(ac, sec, brown) {
+  const n = Math.floor(ac.sampleRate * sec), b = ac.createBuffer(1, n, ac.sampleRate), d = b.getChannelData(0);
+  const r = rng(brown ? 3 : 4); let last = 0;
+  for (let i = 0; i < n; i++) { const w = r() * 2 - 1; if (brown) { last = (last + 0.02 * w) / 1.02; d[i] = last * 3.5; } else d[i] = w; }
+  return b;
+}
+function curve(k) { const n = 2049, c = new Float32Array(n); for (let i = 0; i < n; i++) { const x = i * 2 / (n - 1) - 1; c[i] = (1 + k) * x / (1 + k * Math.abs(x)); } return c; }
+
+function buildAudio(ac, T0, dests, buf = SHOUT_BUF, rev = SHOUT_REV) {
+  const at = s => T0 + Math.max(0, s);
+  const r = rng(2024);
+  const comp = ac.createDynamicsCompressor();
+  comp.threshold.value = -14; comp.knee.value = 8; comp.ratio.value = 10; comp.attack.value = 0.002; comp.release.value = 0.25;
+  const master = ac.createGain(); master.gain.value = 0.85;
+  comp.connect(master); dests.forEach(d => master.connect(d));
+  const white = noiseBuf(ac, 3, false), brown = noiseBuf(ac, 4, true);
+  const src = (b, loop) => { const s = ac.createBufferSource(); s.buffer = b; s.loop = !!loop; return s; };
+  const biq = (type, f, q = 1) => { const b = ac.createBiquadFilter(); b.type = type; b.frequency.value = f; b.Q.value = q; return b; };
+  const gain = v => { const g = ac.createGain(); g.gain.value = v; return g; };
+  const env = (g, time, peak, atk, rel) => { g.gain.setValueAtTime(0.0001, time); g.gain.exponentialRampToValueAtTime(peak, time + atk); g.gain.exponentialRampToValueAtTime(0.0001, time + atk + rel); };
+  const noiseShot = (time, dur, type, f, q, peak, atk = 0.01) => {
+    const n = src(white, true), fl = biq(type, f, q), g = gain(0.0001);
+    env(g, time, peak, Math.min(atk, dur / 2), dur);
+    n.connect(fl); fl.connect(g); g.connect(comp); n.start(time, (time * 7.3) % 2); n.stop(time + atk + dur + 0.1);
+    return fl;
+  };
+  const whoosh = (time, dur, f0, f1, peak) => {
+    const fl = noiseShot(time, dur, 'bandpass', f0, 1.4, peak, dur * 0.45);
+    fl.frequency.setValueAtTime(f0, time); fl.frequency.exponentialRampToValueAtTime(f1, time + dur * 0.45);
+    fl.frequency.exponentialRampToValueAtTime(f0 * 0.7, time + dur);
+  };
+  const tone = (time, f, dur, peak, type = 'sine', f1 = null) => {
+    const o = ac.createOscillator(), g = gain(0.0001);
+    o.type = type; o.frequency.setValueAtTime(f, time); if (f1) o.frequency.exponentialRampToValueAtTime(f1, time + dur);
+    env(g, time, peak, 0.01, dur);
+    o.connect(g); g.connect(comp); o.start(time); o.stop(time + dur + 0.05);
+  };
+  const thump = (time, amt, f0 = 95) => {
+    const o = ac.createOscillator(), g = gain(0.0001);
+    o.frequency.setValueAtTime(f0, time); o.frequency.exponentialRampToValueAtTime(32, time + 0.3);
+    env(g, time, amt, 0.01, 0.44); o.connect(g); g.connect(comp); o.start(time); o.stop(time + 0.5);
+  };
+  const boom = (time, size) => {
+    const n = src(white, true), lp = biq('lowpass', 4000), sh = ac.createWaveShaper(), g = gain(0.0001);
+    sh.curve = curve(45);
+    lp.frequency.setValueAtTime(4000, time); lp.frequency.exponentialRampToValueAtTime(60, time + 1.2 * size);
+    env(g, time, 2.2 * size, 0.01, 2.6 * size);
+    n.connect(lp); lp.connect(sh); sh.connect(g); g.connect(comp); n.start(time); n.stop(time + 3 * size + 0.1);
+    const o = ac.createOscillator(), og = gain(0.0001);
+    o.frequency.setValueAtTime(120, time); o.frequency.exponentialRampToValueAtTime(24, time + 1.5 * size);
+    env(og, time, 1.8 * size, 0.01, 2.4 * size); o.connect(og); og.connect(comp); o.start(time); o.stop(time + 2.6 * size);
+  };
+
+  /* --- bombaclat every minute --- */
+  const echo = ac.createDelay(1), echoFb = gain(0.4), echoWet = gain(0.5);
+  echo.delayTime.value = 0.21; echo.connect(echoFb); echoFb.connect(echo); echo.connect(echoWet); echoWet.connect(comp);
+  for (const sh of SHOUTS) {
+    if (!buf) break;
+    const time = at(sh.t), s = src(sh.mode === 'reverse' ? rev : buf); s.playbackRate.value = sh.rate;
+    const g = gain(sh.mode === 'behind' ? 0.35 : 0.9);
+    let node = s;
+    if (sh.mode === 'behind') { const lp = biq('lowpass', 650); s.connect(lp); node = lp; }   // left behind, muffled
+    node.connect(g); g.connect(comp);
+    if (sh.mode !== 'normal' || sh.m >= 13) g.connect(echo);
+    s.start(sh.mode === 'behind' ? time + 0.12 : time);
+  }
+
+  /* --- footsteps (until they blur into a rumble) --- */
+  for (let k = 0, last = 0; ; k++) {
+    const tt = k * 0.01; if (tt > st(6)) break;
+    const n = Math.floor(phase(tt) / Math.PI);
+    if (n > last) { last = n; const amp = 0.18 * (1 - smooth((tt - st(4)) / (st(6) - st(4)))); if (amp > 0.01) { noiseShot(at(tt), 0.06, 'lowpass', 500, 0.7, amp); thump(at(tt), amp * 0.8, 70); } }
+  }
+  /* --- wind rising with speed --- */
+  const wn = src(white, true), wbp = biq('bandpass', 300, 0.7), wg = gain(0);
+  wn.connect(wbp); wbp.connect(wg); wg.connect(comp);
+  for (const s of STAGES) {
+    if (s.m > 12) break;
+    wg.gain.setTargetAtTime(0.03 + 0.5 * smooth(s.m / 10), at(s.start), 0.3);
+    wbp.frequency.setTargetAtTime(300 + 2800 * smooth(s.m / 10), at(s.start), 0.3);
+  }
+  wg.gain.setTargetAtTime(0, at(T_CRUISE), 0.2);
+  wn.start(at(0)); wn.stop(at(T_CRUISE + 1));
+  /* --- cars + plane passing --- */
+  for (const c of cars) {
+    let prev = carX(c, 0);
+    for (let tt = 0.01; tt < T_BOOM; tt += 0.01) { const x = carX(c, tt); if (prev > 0 && x <= 0 && prev - x < 50) whoosh(at(tt - 0.15), 0.6, 400, 1800, 0.25); prev = x; }
+  }
+  for (let tt = st(7); tt < st(9); tt += 0.01) {
+    const a = planeX(tt), b = planeX(tt + 0.01);
+    if ((a < 0) !== (b < 0)) { whoosh(at(tt - 0.4), 1.4, 150, 900, 0.35); noiseShot(at(tt - 0.4), 1.4, 'lowpass', 300, 0.7, 0.3, 0.6); }
+  }
+  /* --- sonic boom: the double crack --- */
+  boom(at(T_BOOM), 1.1); boom(at(T_BOOM + 0.13), 0.8); thump(at(T_BOOM), 1);
+  /* --- fire --- */
+  { const n = src(white, true), bp = biq('bandpass', 900, 0.6), g = gain(0);
+    n.connect(bp); bp.connect(g); g.connect(comp); g.gain.setTargetAtTime(0.25, at(T_FIRE), 0.2); g.gain.setTargetAtTime(0, at(T_ORBIT), 0.1);
+    n.start(at(0)); n.stop(at(T_ORBIT + 0.5));
+    for (let i = 0; i < 50; i++) noiseShot(at(T_FIRE + r() * (T_ORBIT - T_FIRE)), 0.02, 'highpass', 2500, 0.7, 0.12 + r() * 0.12); }
+  /* --- orbit: whoosh per lap, then launch --- */
+  for (let tt = T_ORBIT; tt < T_LAUNCH; tt += 0.01) {
+    const a = Math.floor((sample(ANG, tt) + 2.2) / (2 * Math.PI)), b = Math.floor((sample(ANG, tt + 0.01) + 2.2) / (2 * Math.PI));
+    if (b > a) whoosh(at(tt - 0.25), 0.7, 300, 2500, 0.35);
+  }
+  { const n = src(brown, true), lp = biq('lowpass', 200), g = gain(0.0001);
+    n.connect(lp); lp.connect(g); g.connect(comp);
+    g.gain.setValueAtTime(0.0001, at(T_LAUNCH)); g.gain.exponentialRampToValueAtTime(1.2, at(T_LAUNCH + 0.4)); g.gain.exponentialRampToValueAtTime(0.0001, at(T_LAUNCH + 3));
+    lp.frequency.setValueAtTime(200, at(T_LAUNCH)); lp.frequency.exponentialRampToValueAtTime(1800, at(T_LAUNCH + 1));
+    n.start(at(T_LAUNCH)); n.stop(at(T_LAUNCH + 3.1)); }
+  boom(at(T_LAUNCH), 0.9);
+  /* --- space: drone, flybys, light speed --- */
+  { const g = gain(0);
+    for (const f of [55, 82.5, 110.3]) { const o = ac.createOscillator(); o.frequency.value = f; o.type = 'triangle'; o.connect(g); o.start(at(T_CRUISE - 0.5)); o.stop(at(T_FLASH)); }
+    g.connect(comp); g.gain.setTargetAtTime(0.06, at(T_CRUISE), 0.5); g.gain.setTargetAtTime(0.1, at(T_FTL), 0.3); g.gain.setTargetAtTime(0.035, at(st(64)), 0.6); }
+  whoosh(at(st(22) + 1.2), 1.4, 120, 700, 0.5);
+  whoosh(at(st(35) + 1.2), 1.4, 120, 600, 0.5);
+  whoosh(at(st(48) + 1.3), 1.4, 200, 3000, 0.45); tone(at(st(48) + 1.5), 1760, 1.2, 0.06, 'sine', 2640);
+  tone(at(T_FTL - 0.6), 180, 0.6, 0.25, 'sawtooth', 3600); boom(at(T_FTL), 1.1);
+  for (const m of [35, 48]) boom(at(st(m) + 0.15), 0.6);
+  /* --- galaxy --- */
+  { const n = src(white, true), lp = biq('lowpass', 300), g = gain(0.0001);
+    n.connect(lp); lp.connect(g); g.connect(comp);
+    g.gain.setValueAtTime(0.0001, at(T_GAL)); g.gain.exponentialRampToValueAtTime(0.7, at(T_GAL + 1.5)); g.gain.exponentialRampToValueAtTime(0.0001, at(T_GAL + 3.4));
+    lp.frequency.setValueAtTime(300, at(T_GAL)); lp.frequency.exponentialRampToValueAtTime(3000, at(T_GAL + 2.6));
+    n.start(at(T_GAL)); n.stop(at(T_GAL + 3.5)); }
+  boom(at(T_GAL + 2.8), 1.4);
+  tone(at(st(64) + 0.7), 523, 1.6, 0.06); tone(at(st(64) + 1.1), 494, 1.6, 0.05); tone(at(st(64) + 1.5), 392, 2.2, 0.06);   // sad little "uh oh"
+
+  master.gain.setValueAtTime(0.85, at(T_FLASH - 0.01));
+  master.gain.setValueAtTime(0, at(T_FLASH));
+  master.gain.setValueAtTime(0.85, at(T_MORAL + 0.3));
+  for (const f of [880, 1320]) tone(at(T_MORAL + 0.35), f, 1.8, 0.25);
+}
+
+/* =====================  playback / recording  ===================== */
+const statusEl = document.getElementById('status');
+const playBtn = document.getElementById('play'), recBtn = document.getElementById('rec');
+const FIXED_T = params.has('t') ? parseFloat(params.get('t')) : null;
+if (params.has('clean')) document.body.classList.add('clean');
+let ac = null, T0 = 0, mode = null, rec = null, chunks = [], mime = '';
+
+async function start(record) {
+  if (mode) return;
+  playBtn.disabled = recBtn.disabled = true;
+  await shoutReady;
+  ac = new AudioContext({ sampleRate: 48000 });
+  await ac.resume();
+  const dests = [ac.destination];
+  let streamDest = null;
+  if (record) { streamDest = ac.createMediaStreamDestination(); dests.push(streamDest); }
+  T0 = ac.currentTime + 0.4;
+  buildAudio(ac, T0, dests);
+  if (record) {
+    const vs = out.captureStream(30);
+    const stream = new MediaStream([...vs.getVideoTracks(), ...streamDest.stream.getAudioTracks()]);
+    mime = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm', 'video/mp4']
+      .find(m => window.MediaRecorder && MediaRecorder.isTypeSupported(m)) || '';
+    rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 16e6, audioBitsPerSecond: 192000 });
+    chunks = [];
+    rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+    rec.onstop = () => {
+      const name = `faster_every_minute.${mime.includes('mp4') ? 'mp4' : 'webm'}`;
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob(chunks, { type: mime })); a.download = name; a.click();
+      statusEl.textContent = `saved ${name}`;
+    };
+    rec.start(250);
+  }
+  mode = record ? 'rec' : 'play';
+}
+function finish() {
+  if (rec && rec.state !== 'inactive') rec.stop();
+  rec = null; mode = null; ac.close(); ac = null;
+  playBtn.disabled = recBtn.disabled = false;
+}
+playBtn.onclick = () => start(false);
+recBtn.onclick = () => start(true);
+
+function frame(t) {
+  if (chapter(t) === 'ground') { updateGround(t); renderer.render(ground, camG); }
+  else { updateSpace(t); renderer.render(space, camS); }
+  drawHUD(t);
+}
+function loop() {
+  requestAnimationFrame(loop);
+  const t = Math.max(0, FIXED_T ?? (mode && ac ? ac.currentTime - T0 : 0));
+  frame(t);
+  if (mode) {
+    statusEl.textContent = `${mode === 'rec' ? '● REC' : '▶'} ${t.toFixed(1)} / ${DUR.toFixed(1)}s`;
+    if (t > DUR + 0.2) finish();
+  }
+}
+loop();
+window.__louder = { buildAudio, DUR, frame, shoutReady, STAGES };
+</script>
+</body>
+</html>

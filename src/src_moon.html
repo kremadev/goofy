@@ -1,0 +1,692 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Moon Crash</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;color:#fff;font-family:system-ui,sans-serif;overflow:hidden}
+  body{display:flex;align-items:center;justify-content:center}
+  #out{height:100vh;aspect-ratio:9/16;max-width:100vw;display:block;background:#111}
+  #ui{position:fixed;top:12px;left:12px;display:flex;gap:8px;z-index:2}
+  button{font:600 14px system-ui,sans-serif;padding:9px 14px;border-radius:8px;border:0;cursor:pointer;background:#eee;color:#111}
+  button#rec{background:#e5383b;color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  #status{position:fixed;bottom:12px;left:12px;font:13px ui-monospace,monospace;opacity:.85;z-index:2}
+  body.clean #ui,body.clean #status{display:none}
+</style>
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}
+</script>
+</head>
+<body>
+<div id="ui">
+  <button id="play">▶ Preview</button>
+  <button id="rec">● Record video</button>
+</div>
+<canvas id="out" width="1080" height="1920"></canvas>
+<div id="status">ready</div>
+
+<script type="module">
+import * as THREE from 'three';
+
+/* ============================================================
+   What if the Moon crashed into Earth?
+   ?t=12.5  -> still frame at that time     ?clean -> hide buttons
+   ============================================================ */
+const params = new URLSearchParams(location.search);
+const W = 1080, H = 1920;
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+const smooth = x => { x = clamp(x); return x * x * (3 - 2 * x); };
+const lerp = (a, b, t) => a + (b - a) * t;
+function rng(seed) {
+  return () => {
+    seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+    let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+const UP = new THREE.Vector3(0, 1, 0);
+
+/* =====================  physics for the captions  ===================== */
+// radial free fall from 384,400 km (Moon suddenly stops orbiting), Earth+Moon mass
+const MU = 6.6743e-11 * (5.972e24 + 7.342e22), R0 = 384400e3, R_CONTACT = (6371 + 1737) * 1e3;
+const fallTime = r => { const x = r / R0; return Math.sqrt(R0 ** 3 / (2 * MU)) * (Math.sqrt(x * (1 - x)) + Math.acos(Math.sqrt(x))); };
+const T_TOTAL = fallTime(R_CONTACT);
+function countdown(dKm) {
+  const s = T_TOTAL - fallTime(dKm * 1000);
+  if (s > 2 * 86400) return `${(s / 86400).toFixed(1)} days to impact`;
+  if (s > 3 * 3600) return `${Math.round(s / 3600)} hours to impact`;
+  if (s > 3600) { const h = Math.floor(s / 3600); return `${h} h ${Math.round((s - h * 3600) / 60)} min to impact`; }
+  return `${Math.max(1, Math.round(s / 60))} minutes to impact`;
+}
+const V_IMPACT_KMH = Math.sqrt(2 * MU * (1 / R_CONTACT - 1 / R0)) * 3.6;
+
+/* =====================  timeline  ===================== */
+// key, top label, big line, caption, seconds, moon distance (km) or null, scene
+const DEFS = [
+  ['normal', 'A normal evening', '384,400 km', 'The Moon, minding its business', 4.4, 384400, 'beach'],
+  ['stop', countdown(384400), '384,400 km', 'Suddenly it stops orbiting...\nand starts falling.', 4.0, 384400, 'beach'],
+  ['d192', countdown(192200), '192,200 km', '2× bigger in the sky.\nTides 8× stronger.', 4.6, 192200, 'beach'],
+  ['d100', countdown(100000), '100,000 km', 'Tides 57× stronger.\nThe beach is gone.', 4.6, 100000, 'beach'],
+  ['d50', countdown(50000), '50,000 km', 'Tides 450× stronger.\nTsunamis every 12 hours.', 4.8, 50000, 'beach'],
+  ['d25', countdown(25000), '25,000 km', '15× bigger. Earthquakes +\nvolcanoes everywhere.', 4.6, 25000, 'beach'],
+  ['roche', countdown(18000), '18,000 km', "Earth's gravity rips\nthe Moon apart.", 5.0, 18000, 'space'],
+  ['rain', countdown(10000), '10,000 km', 'Moon chunks rain down.\nThe sky is on fire.', 4.8, 10000, 'space'],
+  ['impact', 'Impact', `${Math.round(V_IMPACT_KMH / 100) * 100 .toLocaleString?.() ?? ''}`, '~8 million× the asteroid\nthat killed the dinosaurs.', 5.0, 8108, 'space'],
+  ['lava', '1 hour later', 'Lava planet', "Oceans boil away.\nEarth's surface melts.", 4.6, null, 'space'],
+  ['ring', 'Years later', 'Rings!', 'The debris forms\na ring around Earth.', 4.6, null, 'space'],
+  ['fact', 'Fun fact', '4.5 billion years ago', 'A crash like this is probably\nhow we got the Moon in the first place.', 5.4, null, 'space'],
+];
+DEFS[8][2] = `${(Math.round(V_IMPACT_KMH / 100) * 100).toLocaleString('en-US')} km/h`;
+const STAGES = [];
+{ let s = 0; for (const [key, top, big, label, d, dist, sceneName] of DEFS) { STAGES.push({ key, top, big, label, start: s, dur: d, dist, scene: sceneName }); s += d; } }
+const stage = k => STAGES.find(x => x.key === k);
+const st = k => stage(k).start;
+const T_FALL   = st('stop') + 1.2;
+const T_SPACE  = st('roche');
+const T_BREAK  = st('roche') + 1.0;
+const T_IMPACT = st('impact') + 0.35;
+const T_FLASH  = st('fact') + stage('fact').dur;
+const T_MORAL  = T_FLASH + 0.45;
+const DUR      = T_MORAL + 4.4;
+function stageIndex(t) { let i = 0; for (let k = 0; k < STAGES.length; k++) if (t >= STAGES[k].start) i = k; return i; }
+const stageAt = t => STAGES[stageIndex(t)];
+// Moon distance (km), eased in log space between stages; it starts moving once it "stops orbiting"
+function moonDist(t) {
+  const i = stageIndex(t), s = STAGES[i];
+  if (!s.dist) return 8108;
+  if (i === 0) return s.dist;
+  const prev = STAGES[i - 1].dist ?? s.dist;
+  const k = s.key === 'impact' ? smooth((t - s.start) / 0.35) : smooth((t - s.start) / 1.2);
+  return Math.exp(lerp(Math.log(prev), Math.log(s.dist), k));
+}
+
+/* ---------- the shout clip ---------- */
+const SHOUT_B64 = "__SHOUT_B64__";
+let SHOUT_BUF = null, SHOUT_ENV = null, SHOUT_DUR = 1.33;
+const SHOUTS = STAGES.filter(s => ['normal', 'stop', 'd192', 'd100', 'd50', 'd25', 'roche', 'rain', 'impact'].includes(s.key))
+  .map((s, i) => ({ t: s.key === 'impact' ? T_IMPACT - 1.0 : s.start + (s.key === 'normal' ? 1.4 : 0.15), key: s.key, i, rate: s.key === 'impact' ? 0.8 : 1 }));
+const shoutLen = sh => SHOUT_DUR / sh.rate;
+function shoutAt(t) { for (let i = SHOUTS.length - 1; i >= 0; i--) { const sh = SHOUTS[i]; if (t >= sh.t) return t < sh.t + shoutLen(sh) ? sh : null; } return null; }
+function shoutEnv(t) {
+  const sh = shoutAt(t); if (!sh || !SHOUT_ENV) return 0;
+  return SHOUT_ENV[clamp(Math.floor((t - sh.t) * sh.rate * 100), 0, SHOUT_ENV.length - 1)] || 0;
+}
+async function loadShout() {
+  const bytes = Uint8Array.from(atob(SHOUT_B64), c => c.charCodeAt(0));
+  const oc = new OfflineAudioContext(1, 1, 48000);
+  SHOUT_BUF = await oc.decodeAudioData(bytes.buffer);
+  SHOUT_DUR = SHOUT_BUF.duration;
+  const d = SHOUT_BUF.getChannelData(0), w = Math.floor(SHOUT_BUF.sampleRate / 100);
+  const env = []; let mx = 0;
+  for (let i = 0; i < d.length; i += w) { let a = 0; for (let j = i; j < Math.min(i + w, d.length); j++) a += d[j] * d[j]; const r = Math.sqrt(a / w); env.push(r); mx = Math.max(mx, r); }
+  SHOUT_ENV = env.map(v => Math.pow(v / mx, 0.6));
+}
+const shoutReady = loadShout();
+
+/* =====================  shared bits  ===================== */
+const out = document.getElementById('out');
+const ctx = out.getContext('2d');
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true, logarithmicDepthBuffer: true });
+renderer.setPixelRatio(1); renderer.setSize(W, H, false);
+renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+const matCache = {};
+const M = c => matCache[c] ??= new THREE.MeshStandardMaterial({ color: c, roughness: 0.85, flatShading: true });
+const G = {
+  leg: new THREE.BoxGeometry(0.17, 0.75, 0.2).translate(0, -0.375, 0),
+  arm: new THREE.CapsuleGeometry(0.07, 0.42, 3, 6).translate(0, -0.28, 0),
+  body: new THREE.CapsuleGeometry(0.25, 0.45, 4, 8),
+  head: new THREE.IcosahedronGeometry(0.23, 1),
+  eye: new THREE.SphereGeometry(0.04, 8, 6),
+  mouth: new THREE.SphereGeometry(0.065, 12, 8),
+};
+function makePerson(shirt, pants, skin) {
+  const g = new THREE.Group();
+  const add = (geo, m, x, y, z, parent = g) => { const o = new THREE.Mesh(geo, m); o.position.set(x, y, z); o.castShadow = true; parent.add(o); return o; };
+  const pivot = (x, y) => { const p = new THREE.Group(); p.position.set(x, y, 0); g.add(p); return p; };
+  const hipL = pivot(-0.11, 0.78), hipR = pivot(0.11, 0.78);
+  add(G.leg, M(pants), 0, 0, 0, hipL); add(G.leg, M(pants), 0, 0, 0, hipR);
+  add(G.body, M(shirt), 0, 1.12, 0);
+  const shL = pivot(-0.33, 1.38), shR = pivot(0.33, 1.38);
+  add(G.arm, M(shirt), 0, 0, 0, shL); add(G.arm, M(shirt), 0, 0, 0, shR);
+  const head = add(G.head, M(skin), 0, 1.66, 0);
+  add(G.eye, M(0x111111), -0.08, 0.05, 0.2, head); add(G.eye, M(0x111111), 0.08, 0.05, 0.2, head);
+  const mouth = add(G.mouth, M(0x2a0a0a), 0, -0.08, 0.2, head);
+  mouth.scale.set(1, 0.45, 0.45);
+  return { g, hipL, hipR, shL, shR, head, mouth };
+}
+const glowTex = (() => {
+  const c = document.createElement('canvas'); c.width = c.height = 64;
+  const x = c.getContext('2d'), g = x.createRadialGradient(32, 32, 0, 32, 32, 32);
+  g.addColorStop(0, 'rgba(255,255,255,1)'); g.addColorStop(0.35, 'rgba(255,255,255,0.55)'); g.addColorStop(1, 'rgba(255,255,255,0)');
+  x.fillStyle = g; x.fillRect(0, 0, 64, 64);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+})();
+const glowSprite = (color, size) => { const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTex, color, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true })); s.scale.setScalar(size); return s; };
+function moonGeometry(radius, detail) {
+  const geo = new THREE.IcosahedronGeometry(radius, detail);
+  const p = geo.attributes.position, col = new Float32Array(p.count * 3), r = rng(17), v = new THREE.Vector3();
+  const craters = Array.from({ length: 26 }, () => ({ d: new THREE.Vector3(r() - 0.5, r() - 0.5, r() - 0.5).normalize(), s: 0.08 + r() * 0.22 }));
+  for (let i = 0; i < p.count; i += 3) {
+    v.set(0, 0, 0); for (let k = 0; k < 3; k++) v.x += p.getX(i + k), v.y += p.getY(i + k), v.z += p.getZ(i + k);
+    v.normalize();
+    let g = 0.72 + (r() - 0.5) * 0.06;
+    for (const c of craters) { const a = v.angleTo(c.d); if (a < c.s) g -= 0.22 * (1 - a / c.s); }
+    for (let k = 0; k < 3; k++) col.set([g, g, g * 1.02], (i + k) * 3);
+  }
+  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  return geo;
+}
+
+/* =====================  beach scene (meters)  ===================== */
+const beach = new THREE.Scene();
+const camB = new THREE.PerspectiveCamera(45, W / H, 0.1, 5000);
+const skyGeo = new THREE.SphereGeometry(3000, 32, 16);
+{
+  const c = new Float32Array(skyGeo.attributes.position.count * 3);
+  skyGeo.setAttribute('color', new THREE.BufferAttribute(c, 3));
+}
+const skyMat = new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.BackSide, depthWrite: false, fog: false });
+const sky = new THREE.Mesh(skyGeo, skyMat); beach.add(sky);
+const SKY_TOP = new THREE.Color(0x1b2a5c), SKY_MID = new THREE.Color(0x7a5c9e), SKY_HOR = new THREE.Color(0xff9a6b);
+const RED_TOP = new THREE.Color(0x2a0a12), RED_MID = new THREE.Color(0x8a1e1e), RED_HOR = new THREE.Color(0xff5a1f);
+function paintSky(k) {
+  const p = skyGeo.attributes.position, c = skyGeo.attributes.color, a = new THREE.Color(), b = new THREE.Color(), col = new THREE.Color();
+  for (let i = 0; i < p.count; i++) {
+    const y = p.getY(i) / 3000;
+    const top = a.copy(SKY_TOP).lerp(RED_TOP, k), mid = b.copy(SKY_MID).lerp(RED_MID, k), hor = new THREE.Color().copy(SKY_HOR).lerp(RED_HOR, k);
+    if (y > 0.25) col.copy(mid).lerp(top, clamp((y - 0.25) / 0.6)); else col.copy(hor).lerp(mid, clamp(y / 0.25));
+    c.setXYZ(i, col.r, col.g, col.b);
+  }
+  c.needsUpdate = true;
+}
+let skyPainted = -1;
+beach.add(new THREE.HemisphereLight(0xffd2b0, 0x3a4a5a, 1.0));
+const sunB = new THREE.DirectionalLight(0xffb27a, 2.2);
+sunB.position.set(30, 14, 25); sunB.castShadow = true; sunB.shadow.mapSize.set(2048, 2048);
+Object.assign(sunB.shadow.camera, { left: -25, right: 25, top: 25, bottom: -25, near: 1, far: 120 });
+beach.add(sunB);
+// sand: flat near us, slopes down into the sea
+{
+  const g = new THREE.PlaneGeometry(400, 260, 80, 52).rotateX(-Math.PI / 2);
+  const p = g.attributes.position;
+  for (let i = 0; i < p.count; i++) { const z = p.getZ(i); p.setY(i, z < -5 ? (z + 5) * 0.12 : 0); }
+  g.translate(0, 0, 100); g.computeVertexNormals();
+  const m = new THREE.Mesh(g, M(0xe6cf9a)); m.receiveShadow = true; beach.add(m);
+}
+// ocean
+const OCEAN_SEG = 110;
+const oceanGeo = new THREE.PlaneGeometry(1600, 1200, OCEAN_SEG, OCEAN_SEG).rotateX(-Math.PI / 2).translate(0, 0, -560);
+const oceanBase = Float32Array.from(oceanGeo.attributes.position.array);
+const ocean = new THREE.Mesh(oceanGeo, new THREE.MeshStandardMaterial({ color: 0x2f7fa8, roughness: 0.35, metalness: 0.1, flatShading: true, transparent: true, opacity: 0.93 }));
+ocean.receiveShadow = true; beach.add(ocean);
+function seaLevel(t) {
+  const k = stageAt(t).key;
+  const lv = { normal: -0.6, stop: -0.6, d192: -0.1, d100: 0.7, d50: 1.6, d25: 2.0 }[k] ?? 2;
+  const i = stageIndex(t), prev = i ? ({ normal: -0.6, stop: -0.6, d192: -0.1, d100: 0.7, d50: 1.6, d25: 2.0 }[STAGES[i - 1].key] ?? lv) : lv;
+  return lerp(prev, lv, smooth((t - stageAt(t).start) / 1.6));
+}
+function waveAmp(t) { const k = stageAt(t).key; return { normal: 0.15, stop: 0.15, d192: 0.3, d100: 0.55, d50: 1.3, d25: 1.6 }[k] ?? 1.6; }
+function waveAt(x, z, t, amp) {
+  return amp * (0.55 * Math.sin(0.11 * z - 1.6 * t + 0.05 * x) + 0.3 * Math.sin(0.23 * z + 0.17 * x - 2.3 * t) + 0.15 * Math.sin(0.5 * x - 1.1 * t + 0.3 * z));
+}
+// town bits
+{
+  const r = rng(7);
+  const COLS = [0xf4e1c1, 0xe8b4a0, 0xb8c4d6, 0xd8d0f0, 0xf2c57c, 0xc9e4ca];
+  for (let i = 0; i < 14; i++) {
+    const side = i % 2 ? 1 : -1, x = side * (9 + r() * 35), z = 4 + r() * 30, w = 4 + r() * 3, h = 3 + r() * 5;
+    const b = new THREE.Mesh(new THREE.BoxGeometry(w, h, w).translate(0, h / 2, 0), M(COLS[i % 6])); b.position.set(x, 0, z); b.castShadow = b.receiveShadow = true; beach.add(b);
+    const roof = new THREE.Mesh(new THREE.ConeGeometry(w * 0.75, 1.8, 4).rotateY(Math.PI / 4).translate(0, h + 0.9, 0), M(0xa0523d)); roof.position.set(x, 0, z); roof.castShadow = true; beach.add(roof);
+  }
+  for (let i = 0; i < 12; i++) {
+    const x = (i % 2 ? 1 : -1) * (4 + r() * 20), z = -2 + r() * 12;
+    const g = new THREE.Group();
+    const lean = (r() - 0.5) * 0.4;
+    const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.18, 5, 6).translate(0, 2.5, 0), M(0x8a6a44)); trunk.rotation.z = lean; g.add(trunk);
+    for (let k = 0; k < 6; k++) { const leaf = new THREE.Mesh(new THREE.ConeGeometry(0.35, 2.4, 4).translate(0, 1.2, 0), M(0x3f9b4f)); leaf.position.set(-Math.sin(lean) * 5, 5, 0); leaf.rotation.set(Math.PI / 2.4, k * Math.PI / 3, 0, 'YXZ'); g.add(leaf); }
+    g.traverse(o => { if (o.isMesh) o.castShadow = true; }); g.position.set(x, 0, z); beach.add(g);
+  }
+  // lifeguard tower
+  const tw = new THREE.Group();
+  for (const [x, z] of [[-0.8, -0.8], [0.8, -0.8], [-0.8, 0.8], [0.8, 0.8]]) tw.add(Object.assign(new THREE.Mesh(new THREE.BoxGeometry(0.15, 2.4, 0.15).translate(x, 1.2, z), M(0xf2f2f2))));
+  const hut = new THREE.Mesh(new THREE.BoxGeometry(2, 1.4, 2).translate(0, 3.1, 0), M(0xe63946)); tw.add(hut);
+  tw.traverse(o => { if (o.isMesh) o.castShadow = true; }); tw.position.set(7, 0, -2.5); beach.add(tw);
+}
+const hero = makePerson(0xff6b2c, 0x1d3557, 0xf1c27d);
+beach.add(hero.g);
+const raft = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.18, 1.1), M(0x8a5a2b)); raft.castShadow = true; raft.visible = false; beach.add(raft);
+const peds = [];
+{
+  const SH = [0x4ea8de, 0x80ed99, 0xffd166, 0xef476f, 0x9b5de5, 0x06d6a0];
+  [[-2.6, -1.2], [2.4, -0.6], [-4.2, 1.4], [3.8, 1.8], [-1.4, 2.6], [5.4, -0.8]].forEach(([x, z], i) => {
+    const p = makePerson(SH[i], 0x333333, [0xf1c27d, 0xc68642, 0x8d5524, 0xffdbac][i % 4]);
+    p.g.position.set(x, 0, z); p.g.rotation.y = Math.PI + (x > 0 ? 0.3 : -0.3); beach.add(p.g); peds.push(p);
+  });
+}
+// the Moon in the sky (placed at a fixed sky distance, sized by its real angular size)
+const MOON_DIR = new THREE.Vector3(-0.18, Math.sin(0.42), -Math.cos(0.42)).normalize();
+const SKY_D = 2400;
+const skyMoon = new THREE.Mesh(moonGeometry(1, 4), new THREE.MeshStandardMaterial({ vertexColors: true, flatShading: true, roughness: 1, emissive: 0x2a2a30, fog: false }));
+beach.add(skyMoon);
+const moonGlow = glowSprite(0xfff1d6, 1); beach.add(moonGlow);
+// volcano glows on the horizon (25,000 km stage)
+const volcs = Array.from({ length: 6 }, (_, i) => { const s = glowSprite(0xff4a1a, 60); s.position.set(-700 + i * 260, 10, -1500 - (i % 2) * 300); s.visible = false; beach.add(s); return s; });
+
+/* =====================  space scene (km)  ===================== */
+const space = new THREE.Scene();
+space.background = new THREE.Color(0x03040c);
+const camS = new THREE.PerspectiveCamera(50, W / H, 1, 1e7);
+space.add(new THREE.AmbientLight(0xffffff, 0.3));
+const sunS = new THREE.DirectionalLight(0xffffff, 2.6); sunS.position.set(-4, 2, 3); space.add(sunS);
+{
+  const r = rng(5150), n = 2500, pos = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) { const u = r() * 2 - 1, a = r() * Math.PI * 2, s = Math.sqrt(1 - u * u); pos.set([Math.cos(a) * s * 3e6, u * 3e6, Math.sin(a) * s * 3e6], i * 3); }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  space.add(new THREE.Points(g, new THREE.PointsMaterial({ color: 0xffffff, size: 2.2, sizeAttenuation: false })));
+}
+const R_E = 6371, R_M = 1737;
+function hash3(x, y, z) { const s = Math.sin(x * 127.1 + y * 311.7 + z * 74.7) * 43758.5453; return s - Math.floor(s); }
+function vnoise(x, y, z) {
+  const xi = Math.floor(x), yi = Math.floor(y), zi = Math.floor(z);
+  const f = v => v * v * (3 - 2 * v), xf = f(x - xi), yf = f(y - yi), zf = f(z - zi);
+  let v = 0;
+  for (let a = 0; a < 2; a++) for (let b = 0; b < 2; b++) for (let c = 0; c < 2; c++)
+    v += hash3(xi + a, yi + b, zi + c) * (a ? xf : 1 - xf) * (b ? yf : 1 - yf) * (c ? zf : 1 - zf);
+  return v;
+}
+const fbm = (x, y, z) => vnoise(x, y, z) * 0.55 + vnoise(x * 2.1, y * 2.1, z * 2.1) * 0.3 + vnoise(x * 4.3, y * 4.3, z * 4.3) * 0.15;
+const earth = new THREE.Group(); space.add(earth);
+function earthGeo(lava) {
+  const geo = new THREE.IcosahedronGeometry(R_E * (lava ? 1.002 : 1), 24);
+  const p = geo.attributes.position, col = new Float32Array(p.count * 3), c = new THREE.Color(), v = new THREE.Vector3();
+  for (let i = 0; i < p.count; i += 3) {
+    v.set(0, 0, 0); for (let k = 0; k < 3; k++) v.x += p.getX(i + k) / 3, v.y += p.getY(i + k) / 3, v.z += p.getZ(i + k) / 3;
+    const n = fbm(v.x * 0.00027 + 3, v.y * 0.00027, v.z * 0.00027);
+    if (lava) c.set(n > 0.56 ? 0x2a0c06 : n > 0.5 ? 0xb3260b : n > 0.44 ? 0xff5a14 : 0xffb347);
+    else if (Math.abs(v.y) > R_E * 0.88) c.set(0xf4f7fb);
+    else if (n > 0.52) c.set(n > 0.6 ? 0x8a7a4a : 0x4f9a44);
+    else c.set(n > 0.48 ? 0x3a86c8 : 0x1f5fa8);
+    for (let k = 0; k < 3; k++) col.set([c.r, c.g, c.b], (i + k) * 3);
+  }
+  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  return geo;
+}
+earth.add(new THREE.Mesh(earthGeo(false), new THREE.MeshStandardMaterial({ vertexColors: true, flatShading: true, roughness: 0.9 })));
+const lavaMat = new THREE.MeshStandardMaterial({ vertexColors: true, flatShading: true, roughness: 0.9, emissive: 0xff3a0a, emissiveIntensity: 0, transparent: true, opacity: 0 });
+const lavaEarth = new THREE.Mesh(earthGeo(true), lavaMat); earth.add(lavaEarth);
+const atmo = new THREE.Mesh(new THREE.SphereGeometry(R_E * 1.04, 64, 40), new THREE.MeshBasicMaterial({ color: 0x7ec8ff, transparent: true, opacity: 0.18, blending: THREE.AdditiveBlending, depthWrite: false }));
+earth.add(atmo);
+const steam = new THREE.Mesh(new THREE.SphereGeometry(R_E * 1.07, 64, 40), new THREE.MeshBasicMaterial({ color: 0xffe2c8, transparent: true, opacity: 0, depthWrite: false }));
+earth.add(steam);
+const U = new THREE.Vector3(0.55, 0.62, 0.56).normalize();      // the Moon comes in from here
+const HIM = new THREE.Vector3(-0.35, 0.25, 0.9).normalize();     // his beach, on the side facing us
+const moonS = new THREE.Mesh(moonGeometry(R_M, 5), new THREE.MeshStandardMaterial({ vertexColors: true, flatShading: true, roughness: 1 }));
+space.add(moonS);
+// chunks for the breakup
+const CH_N = 420;
+const chunkMesh = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(1, 0), new THREE.MeshStandardMaterial({ color: 0xa9a9b0, flatShading: true, roughness: 1, emissive: 0x000000 }), CH_N);
+const chunks = [];
+{
+  const r = rng(321);
+  const side = new THREE.Vector3().crossVectors(U, UP).normalize(), up2 = new THREE.Vector3().crossVectors(side, U).normalize();
+  for (let i = 0; i < CH_N; i++) {
+    let x, y, z; do { x = r() * 2 - 1; y = r() * 2 - 1; z = r() * 2 - 1; } while (x * x + y * y + z * z > 1);
+    chunks.push({ rad: x * R_M, s1: y * R_M, s2: z * R_M, size: 90 + r() * 260, axis: new THREE.Vector3(r() - 0.5, r() - 0.5, r() - 0.5).normalize(), spin: r() * 2, side, up2 });
+  }
+}
+space.add(chunkMesh);
+const fireballs = Array.from({ length: 50 }, () => { const s = glowSprite(0xff8a2a, 600); s.visible = false; space.add(s); return s; });
+const flashS = glowSprite(0xffffff, 1); flashS.visible = false; space.add(flashS);
+const shockRing = new THREE.Mesh(new THREE.TorusGeometry(1, 0.025, 6, 128), new THREE.MeshBasicMaterial({ color: 0xffd27a, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false }));
+shockRing.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), U); space.add(shockRing);
+// debris ring + the new moon
+const RING_N = 9000;
+const ringGeo = new THREE.BufferGeometry();
+const ringPos = new Float32Array(RING_N * 3), ringR = [], ringA = [], ringH = [];
+{ const r = rng(77); for (let i = 0; i < RING_N; i++) { ringR.push(10500 + Math.pow(r(), 0.7) * 14000); ringA.push(r() * Math.PI * 2); ringH.push((r() - 0.5) * 220); } }
+ringGeo.setAttribute('position', new THREE.BufferAttribute(ringPos, 3));
+const ringMat = new THREE.PointsMaterial({ color: 0xd8c2a0, size: 1.8, sizeAttenuation: false, transparent: true, opacity: 0, depthWrite: false });
+const ring = new THREE.Points(ringGeo, ringMat); ring.rotation.x = 0.32; ring.rotation.z = 0.18; space.add(ring);
+const newMoon = new THREE.Mesh(moonGeometry(R_M * 0.9, 4), new THREE.MeshStandardMaterial({ vertexColors: true, flatShading: true, roughness: 1, emissive: 0xff5a1a, emissiveIntensity: 0.4 }));
+newMoon.visible = false; ring.add(newMoon);
+const NEW_MOON_POS = new THREE.Vector3(19000, 0, 0);
+
+/* =====================  per-frame  ===================== */
+const tmpV = new THREE.Vector3(), tmpQ = new THREE.Quaternion(), m4 = new THREE.Matrix4();
+function updateBeach(t) {
+  const s = stageAt(t), d = moonDist(t), env = shoutEnv(t);
+  const red = smooth((t - st('d25')) / 1.5) + (s.key === 'd50' ? 0.2 * smooth((t - s.start) / 2) : 0);
+  const rk = Math.round(clamp(red) * 40) / 40;
+  if (rk !== skyPainted) { paintSky(rk); skyPainted = rk; }
+  // moon: real angular size, plus a touch of glow
+  const ang = Math.atan(R_M / d);
+  skyMoon.position.copy(MOON_DIR).multiplyScalar(SKY_D);
+  skyMoon.scale.setScalar(SKY_D * Math.tan(ang) * 1.6);       // 1.6x so the starting Moon isn't a single pixel on a phone
+  skyMoon.rotation.y = t * 0.02;
+  moonGlow.position.copy(skyMoon.position); moonGlow.scale.setScalar(skyMoon.scale.x * 3.2);
+  moonGlow.material.opacity = 0.35;
+  // ocean
+  const lvl = seaLevel(t), amp = waveAmp(t);
+  const p = oceanGeo.attributes.position;
+  for (let i = 0; i < p.count; i++) { const x = oceanBase[i * 3], z = oceanBase[i * 3 + 2]; p.setY(i, lvl + waveAt(x, z, t, amp * clamp(1 - (z + 40) / 400, 0.4, 1))); }
+  p.needsUpdate = true; oceanGeo.computeVertexNormals();
+  // hero: stands on the beach, then rides a door
+  const onRaft = t >= st('d50');
+  raft.visible = onRaft;
+  const quake = s.key === 'd25' ? 0.06 : 0;
+  let hy = 0, hx = 0, hz = 0;
+  if (onRaft) {
+    hx = 0; hz = 1; hy = lvl + waveAt(0, 1, t, amp * 0.85) + 0.09;
+    raft.position.set(hx, hy - 0.09, hz); raft.rotation.set(Math.sin(t * 1.7) * 0.12, 0.3, Math.sin(t * 1.3) * 0.15);
+  }
+  hero.g.position.set(hx + Math.sin(t * 37) * quake, hy, hz);
+  hero.g.rotation.set(onRaft ? raft.rotation.x : 0, Math.PI - 0.65, onRaft ? raft.rotation.z : 0);
+  const look = smooth((t - T_FALL) / 1);
+  hero.head.rotation.x = -0.35 - 0.35 * look - 0.3 * env;
+  hero.shL.rotation.z = -(0.12 + 0.5 * look); hero.shR.rotation.z = 0.12 + (onRaft ? 2.2 : 0.5) * look;
+  hero.mouth.scale.set(1 + 1.2 * env + 0.3 * look, 0.3 + 2.0 * env + 0.4 * look, 0.45);
+  peds.forEach((pd, i) => {
+    pd.g.visible = t < st('d100') + 1.2;
+    pd.head.rotation.x = -0.6;
+    pd.shR.rotation.x = -2.4 * smooth((t - T_FALL - 0.3 - i * 0.1) / 0.4);   // pointing at the sky
+    const run = smooth((t - st('d100')) / 0.5);
+    pd.g.position.z += 0; pd.g.position.y = 0;
+    if (run > 0) { pd.g.rotation.y = 0; pd.g.position.z = [-1.2, -0.6, 1.4, 1.8, 2.6, -0.8][i] + run * (t - st('d100')) * 6; }
+  });
+  volcs.forEach((v, i) => { v.visible = s.key === 'd25'; v.material.opacity = 0.6 + 0.4 * Math.sin(t * 5 + i); });
+  // camera: low, behind-right, looking up at the Moon with him in frame
+  const sh = quake * 3 + (s.key === 'd50' ? 0.03 : 0);
+  camB.position.set(3.4 + Math.sin(t * 31) * sh, 1.5 + (onRaft ? hy * 0.8 : 0) + Math.sin(t * 27) * sh, 6.2);
+  camB.lookAt(-1.2, 7.2 + (onRaft ? hy * 0.8 : 0), -14);
+}
+function chunkPos(c, t, d, out) {
+  const g = 1 + 3.2 * smooth((t - T_BREAK) / 2.6) + 4 * smooth((t - st('rain')) / 2.5);
+  const r = d + c.rad * g * (c.rad < 0 ? 1.6 : 1);               // near side stretches toward Earth
+  out.copy(U).multiplyScalar(r).addScaledVector(c.side, c.s1 * (1 + 0.6 * (g - 1))).addScaledVector(c.up2, c.s2 * (1 + 0.6 * (g - 1)));
+  return out;
+}
+function updateSpace(t) {
+  const s = stageAt(t), d = moonDist(t);
+  earth.rotation.y = 0;
+  const broken = t >= T_BREAK;
+  moonS.visible = !broken && t < T_IMPACT;
+  moonS.position.copy(U).multiplyScalar(d);
+  moonS.scale.set(1, 1, 1);
+  if (!broken) { const k = smooth((t - st('roche')) / 1.0); moonS.scale.set(1 + 0.25 * k, 1 + 0.25 * k, 1 + 0.25 * k); moonS.lookAt(0, 0, 0); moonS.scale.z = 1 + 0.6 * k; }
+  // chunks
+  chunkMesh.visible = broken && t < T_IMPACT + 1.2;
+  let fb = 0;
+  for (let i = 0; i < CH_N; i++) {
+    const c = chunks[i];
+    chunkPos(c, t, d, tmpV);
+    const len = tmpV.length();
+    let sc = c.size;
+    if (len < R_E * 1.01 || t > T_IMPACT + 0.4) sc = 0.001;
+    if (len < R_E * 1.01) tmpV.setLength(R_E * 1.01);
+    tmpQ.setFromAxisAngle(c.axis, t * c.spin);
+    m4.compose(tmpV, tmpQ, new THREE.Vector3(sc, sc, sc)); chunkMesh.setMatrixAt(i, m4);
+    if (fb < fireballs.length && i % 8 === 0 && len < R_E * 1.35 && sc > 0.01 && broken) { const f = fireballs[fb++]; f.visible = true; f.position.copy(tmpV); f.scale.setScalar(c.size * 4); }
+  }
+  for (; fb < fireballs.length; fb++) fireballs[fb].visible = false;
+  chunkMesh.instanceMatrix.needsUpdate = true;
+  chunkMesh.material.emissive.setRGB(0.6 * smooth((t - st('rain')) / 2), 0.2 * smooth((t - st('rain')) / 2), 0);
+  // impact
+  const ia = t - T_IMPACT;
+  flashS.visible = ia > 0 && ia < 2.5;
+  if (flashS.visible) { flashS.position.copy(U).multiplyScalar(R_E * 1.02); flashS.scale.setScalar(R_E * (1 + ia * 3)); flashS.material.opacity = 1 - ia / 2.5; }
+  shockRing.visible = ia > 0 && ia < 3.5;
+  if (shockRing.visible) { const th = Math.min(Math.PI * 0.95, ia * 0.9); shockRing.position.copy(U).multiplyScalar(R_E * 1.01 * Math.cos(th)); shockRing.scale.setScalar(R_E * 1.01 * Math.sin(th)); shockRing.material.opacity = 0.9 * (1 - ia / 3.5); }
+  const lavaK = smooth((t - T_IMPACT - 0.5) / 2.5);
+  lavaMat.opacity = lavaK; lavaMat.emissiveIntensity = 0.5 * lavaK * (0.85 + 0.15 * Math.sin(t * 3));
+  atmo.material.color.set(lavaK > 0.5 ? 0xff9a5a : 0x7ec8ff);
+  steam.material.opacity = 0.25 * smooth((t - st('lava')) / 2) * (1 - smooth((t - st('ring')) / 2));
+  // ring + new moon
+  const rk = smooth((t - st('ring') + 0.5) / 1.5);
+  ringMat.opacity = rk * (1 - 0.7 * smooth((t - st('fact') - 2.5) / 2.5));
+  ring.visible = rk > 0;
+  if (ring.visible) {
+    const gather = smooth((t - st('fact') - 0.3) / 4);
+    for (let i = 0; i < RING_N; i++) {
+      const a = ringA[i] + (t - st('ring')) * 60000 / ringR[i] ** 1.5 * 40;
+      let x = Math.cos(a) * ringR[i], z = Math.sin(a) * ringR[i], y = ringH[i];
+      if (gather > 0 && i % 3 === 0) { const k = gather * gather; x = lerp(x, NEW_MOON_POS.x, k); z = lerp(z, NEW_MOON_POS.z, k); y = lerp(y, 0, k); }
+      ringPos[i * 3] = x; ringPos[i * 3 + 1] = y; ringPos[i * 3 + 2] = z;
+    }
+    ringGeo.attributes.position.needsUpdate = true;
+    newMoon.visible = gather > 0.35; newMoon.position.copy(NEW_MOON_POS); newMoon.scale.setScalar(smooth((gather - 0.35) / 0.6));
+  }
+  // camera
+  let pos, look;
+  if (s.key === 'roche' || s.key === 'rain') { pos = [-14000, 9000, 52000]; look = [6000, 8000, 3000]; }
+  else if (s.key === 'impact') { pos = [-9000, 7000, 40000]; look = [3000, 3000, 2000]; }
+  else { pos = [-6000, 22000, 62000]; look = [2000, -2000, 0]; }
+  const shake = ia > 0 && ia < 2 ? 900 * (1 - ia / 2) : 0;
+  camS.position.set(pos[0] + Math.sin(t * 37) * shake, pos[1] + Math.sin(t * 29) * shake, pos[2]);
+  camS.lookAt(look[0], look[1], look[2]);
+}
+
+/* =====================  2D overlay  ===================== */
+const F = "system-ui,-apple-system,'Segoe UI',Roboto,Ubuntu,'Noto Sans','DejaVu Sans',sans-serif";
+function txt(s, x, y, size, { weight = 800, color = '#fff', stroke = true, align = 'center', alpha = 1, maxW = 980 } = {}) {
+  ctx.save(); ctx.globalAlpha = clamp(alpha);
+  ctx.font = `${weight} ${size}px ${F}`;
+  const w = ctx.measureText(s).width;
+  if (w > maxW) { size = size * maxW / w; ctx.font = `${weight} ${size}px ${F}`; }
+  ctx.textAlign = align; ctx.textBaseline = 'middle'; ctx.lineJoin = 'round';
+  if (stroke) { ctx.lineWidth = size * 0.17; ctx.strokeStyle = 'rgba(0,0,0,0.85)'; ctx.strokeText(s, x, y); }
+  ctx.fillStyle = color; ctx.fillText(s, x, y); ctx.restore();
+}
+const proj = new THREE.Vector3();
+function toScreen(v, cam) { proj.copy(v).project(cam); return proj.z > 1 ? null : [(proj.x + 1) / 2 * W, (1 - proj.y) / 2 * H]; }
+function marker(s, label, alpha, color = '#ffd23f') {
+  ctx.save(); ctx.globalAlpha = clamp(alpha); ctx.strokeStyle = color; ctx.lineWidth = 6;
+  ctx.beginPath(); ctx.arc(s[0], s[1], 16, 0, Math.PI * 2); ctx.stroke();
+  ctx.font = `900 46px ${F}`;
+  const w = ctx.measureText(label).width;
+  const dir = s[0] + 110 + w < W - 20 ? 1 : s[0] - 110 - w > 20 ? -1 : 0;
+  ctx.beginPath(); ctx.moveTo(s[0] + 14 * dir, s[1] - 16); ctx.lineTo(s[0] + 90 * dir, s[1] - 90); ctx.stroke();
+  ctx.restore();
+  if (dir) txt(label, s[0] + 100 * dir, s[1] - 112, 46, { weight: 900, color, alpha, align: dir > 0 ? 'left' : 'right' });
+  else txt(label, clamp(s[0], w / 2 + 20, W - w / 2 - 20), s[1] - 116, 46, { weight: 900, color, alpha });
+}
+function bubble(text, x, y, alpha) {
+  ctx.save(); ctx.globalAlpha = clamp(alpha); ctx.font = `800 40px ${F}`;
+  const w = ctx.measureText(text).width + 44, h = 70, bx = clamp(x - w / 2, 130, W - 24 - w), by = y - h - 34, tx = clamp(x, bx + 30, bx + w - 30);
+  ctx.fillStyle = '#fff'; ctx.strokeStyle = '#111'; ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.roundRect(bx, by, w, h, 22); ctx.fill(); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(tx - 14, by + h - 2); ctx.lineTo(clamp(x, bx, bx + w), y - 6); ctx.lineTo(tx + 14, by + h - 2); ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.fillRect(tx - 12, by + h - 8, 24, 8);
+  ctx.fillStyle = '#111'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(text, bx + w / 2, by + h / 2 + 1);
+  ctx.restore();
+}
+const headPos = new THREE.Vector3();
+// distance bar: how far the Moon is (log), left side
+const MX = 56, MY = 420, MW = 46, MH = 720, LG_MIN = Math.log10(6000), LG_MAX = Math.log10(400000);
+const TICKS = [[384400, 'normal'], [100000, ''], [18000, 'breakup'], [8108, 'impact']];
+function drawHUD(t) {
+  ctx.drawImage(renderer.domElement, 0, 0, W, H);
+  if (t >= T_FLASH) {
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H);
+    const a1 = smooth((t - T_MORAL) / 0.35), a2 = smooth((t - T_MORAL - 0.45) / 0.35);
+    txt('Moral of the story:', W / 2, 880 - (1 - a1) * 20, 64, { weight: 600, color: '#111', stroke: false, alpha: a1 });
+    txt('leave the Moon alone.', W / 2, 990 - (1 - a2) * 20, 88, { weight: 900, color: '#111', stroke: false, alpha: a2 });
+    return;
+  }
+  const s = stageAt(t), inSpace = t >= T_SPACE, showA = smooth((t - s.start - 0.5) / 0.3);
+  if (!inSpace) {
+    const pm = toScreen(skyMoon.position, camB); if (pm && s.key === 'normal') marker([pm[0], pm[1]], 'the Moon', showA, '#fff1d6');
+    const age = t - (st('stop') + 2.0);
+    if (age > 0 && age < 1.6) { peds[1].head.getWorldPosition(headPos); headPos.y += 0.45; const p = toScreen(headPos, camB); if (p) bubble('is it... getting bigger?', p[0], p[1], 1 - smooth((age - 1.4) / 0.2)); }
+    const age2 = t - (st('d192') + 2.4);
+    if (age2 > 0 && age2 < 1.6) { peds[0].head.getWorldPosition(headPos); headPos.y += 0.45; const p = toScreen(headPos, camB); if (p) bubble('bro it IS getting bigger', p[0], p[1], 1 - smooth((age2 - 1.4) / 0.2)); }
+  } else {
+    if (t < T_IMPACT) {
+      const pm = toScreen(moonS.visible ? moonS.position : tmpV.copy(U).multiplyScalar(moonDist(t)), camS); if (pm) marker(pm, 'Moon', showA, '#fff1d6');
+    }
+    if (t < T_IMPACT + 0.5) { headPos.copy(HIM).multiplyScalar(R_E); const ph = toScreen(headPos, camS); if (ph) marker(ph, 'him (on a door)', showA); }
+    if (s.key === 'fact') { const p = toScreen(newMoon.getWorldPosition(headPos), camS); if (p && newMoon.visible) marker(p, 'new Moon', smooth((t - s.start - 2.6) / 0.4)); }
+  }
+  // title
+  txt('What if the Moon', W / 2, 190, 66, { weight: 800 });
+  txt('crashed into Earth?', W / 2, 268, 66, { weight: 800 });
+  // distance bar
+  if (t < T_IMPACT + 0.3) {
+    const d = moonDist(t), k = clamp((Math.log10(d) - LG_MIN) / (LG_MAX - LG_MIN));
+    ctx.save();
+    ctx.fillStyle = 'rgba(0,0,0,0.45)'; ctx.fillRect(MX, MY, MW, MH);
+    const col = k > 0.6 ? '#7df9ff' : k > 0.3 ? '#ffd23f' : '#ff3b3b';
+    ctx.fillStyle = col; ctx.fillRect(MX, MY + MH * (1 - k), MW, MH * k);
+    ctx.lineWidth = 5; ctx.strokeStyle = '#fff'; ctx.strokeRect(MX, MY, MW, MH);
+    ctx.restore();
+    txt('distance', MX + MW / 2 + 22, MY - 34, 30, { weight: 800 });
+    for (const [v, name] of TICKS) { if (!name) continue; const y = MY + MH * (1 - (Math.log10(v) - LG_MIN) / (LG_MAX - LG_MIN)); ctx.fillStyle = '#fff'; ctx.fillRect(MX + MW, y - 2, 10, 4); txt(name, MX + MW + 16, y, 26, { weight: 700, align: 'left' }); }
+  }
+  // BOMBOCLAT
+  const sh = shoutAt(t);
+  if (sh) {
+    const age = t - sh.t, len = shoutLen(sh), pop = 1 + 0.35 * Math.max(0, 1 - age / 0.12), fade = 1 - smooth((age - (len - 0.25)) / 0.25);
+    const big = sh.key === 'impact';
+    ctx.save(); ctx.translate(W / 2 + Math.sin(t * 61) * (big ? 12 : 4), 1065); ctx.rotate((sh.i % 2 ? 1 : -1) * 0.06);
+    txt('BOMBOCLAT!', 0, 0, (big ? 150 : 92 + sh.i * 4) * pop, { weight: 900, color: big ? '#ff3b3b' : sh.i > 4 ? '#ff9f1c' : '#ffd23f', alpha: fade, maxW: 940 * pop });
+    ctx.restore();
+  }
+  // captions
+  const a = smooth((t - s.start) / 0.18), off = (1 - a) * 22;
+  txt(s.top, W / 2, 1190 + off, 56, { weight: 700, color: '#eee', alpha: a });
+  const bigCol = s.key === 'fact' ? '#7df9ff' : s.dist && s.dist > 60000 ? '#ffd23f' : '#ff5a3b';
+  txt(s.big, W / 2, 1300 + off, s.big.length > 14 ? 104 : 132, { weight: 900, color: bigCol, alpha: a });
+  s.label.split('\n').forEach((line, i) => txt(line, W / 2, 1412 + i * 64 + off, 52, { weight: 700, alpha: a }));
+  // transitions
+  if (t > T_SPACE - 0.35 && t < T_SPACE) { ctx.fillStyle = `rgba(255,255,255,${smooth((t - T_SPACE + 0.35) / 0.35)})`; ctx.fillRect(0, 0, W, H); }
+  if (t >= T_SPACE && t < T_SPACE + 0.6) { ctx.fillStyle = `rgba(255,255,255,${1 - smooth((t - T_SPACE) / 0.6)})`; ctx.fillRect(0, 0, W, H); }
+  if (t > T_IMPACT && t < T_IMPACT + 0.8) { ctx.fillStyle = `rgba(255,255,255,${0.95 * (1 - (t - T_IMPACT) / 0.8)})`; ctx.fillRect(0, 0, W, H); }
+  if (t > T_FLASH - 0.5) { ctx.fillStyle = `rgba(255,255,255,${smooth((t - T_FLASH + 0.5) / 0.5)})`; ctx.fillRect(0, 0, W, H); }
+}
+
+/* =====================  audio  ===================== */
+function noiseBuf(ac, sec, brown) {
+  const n = Math.floor(ac.sampleRate * sec), b = ac.createBuffer(1, n, ac.sampleRate), d = b.getChannelData(0);
+  const r = rng(brown ? 3 : 4); let last = 0;
+  for (let i = 0; i < n; i++) { const w = r() * 2 - 1; if (brown) { last = (last + 0.02 * w) / 1.02; d[i] = last * 3.5; } else d[i] = w; }
+  return b;
+}
+function curve(k) { const n = 2049, c = new Float32Array(n); for (let i = 0; i < n; i++) { const x = i * 2 / (n - 1) - 1; c[i] = (1 + k) * x / (1 + k * Math.abs(x)); } return c; }
+function buildAudio(ac, T0, dests, buf = SHOUT_BUF) {
+  const at = s => T0 + Math.max(0, s);
+  const r = rng(2024);
+  const comp = ac.createDynamicsCompressor();
+  comp.threshold.value = -14; comp.knee.value = 8; comp.ratio.value = 10; comp.attack.value = 0.002; comp.release.value = 0.25;
+  const master = ac.createGain(); master.gain.value = 0.85;
+  comp.connect(master); dests.forEach(d => master.connect(d));
+  const white = noiseBuf(ac, 3, false), brown = noiseBuf(ac, 4, true);
+  const src = (b, loop) => { const s = ac.createBufferSource(); s.buffer = b; s.loop = !!loop; return s; };
+  const biq = (type, f, q = 1) => { const b = ac.createBiquadFilter(); b.type = type; b.frequency.value = f; b.Q.value = q; return b; };
+  const gain = v => { const g = ac.createGain(); g.gain.value = v; return g; };
+  const env = (g, time, peak, atk, rel) => { g.gain.setValueAtTime(0.0001, time); g.gain.exponentialRampToValueAtTime(peak, time + atk); g.gain.exponentialRampToValueAtTime(0.0001, time + atk + rel); };
+  const noiseShot = (time, dur, type, f, q, peak, atk = 0.01, b = white) => {
+    const n = src(b, true), fl = biq(type, f, q), g = gain(0.0001);
+    env(g, time, peak, Math.min(atk, dur / 2), dur);
+    n.connect(fl); fl.connect(g); g.connect(comp); n.start(time, (time * 7.3) % 2); n.stop(time + atk + dur + 0.1); return fl;
+  };
+  const tone = (time, f, dur, peak, type = 'sine', f1 = null) => {
+    const o = ac.createOscillator(), g = gain(0.0001);
+    o.type = type; o.frequency.setValueAtTime(f, time); if (f1) o.frequency.exponentialRampToValueAtTime(f1, time + dur);
+    env(g, time, peak, 0.01, dur); o.connect(g); g.connect(comp); o.start(time); o.stop(time + dur + 0.05);
+  };
+  const thump = (time, amt, f0 = 95, f1 = 30, d = 0.45) => { const o = ac.createOscillator(), g = gain(0.0001); o.frequency.setValueAtTime(f0, time); o.frequency.exponentialRampToValueAtTime(f1, time + d * 0.7); env(g, time, amt, 0.01, d); o.connect(g); g.connect(comp); o.start(time); o.stop(time + d + 0.05); };
+  const boom = (time, size) => {
+    const n = src(white, true), lp = biq('lowpass', 3000), sh = ac.createWaveShaper(), g = gain(0.0001);
+    sh.curve = curve(30); lp.frequency.setValueAtTime(3000, time); lp.frequency.exponentialRampToValueAtTime(50, time + 1.4 * size);
+    env(g, time, 2 * size, 0.01, 2.8 * size); n.connect(lp); lp.connect(sh); sh.connect(g); g.connect(comp); n.start(time); n.stop(time + 3 * size + 0.1);
+    thump(time, 1.6 * size, 110, 22, 2.6 * size);
+  };
+  /* bombaclat */
+  for (const sh of SHOUTS) {
+    if (!buf) break;
+    const s = src(buf); s.playbackRate.value = sh.rate;
+    const g = gain(sh.key === 'impact' ? 1.5 : 0.9); s.connect(g); g.connect(comp);
+    if (sh.key === 'impact') { const d = ac.createWaveShaper(); d.curve = curve(50); const dg = gain(0.7); s.connect(d); d.connect(dg); dg.connect(comp); }
+    s.start(at(sh.t));
+  }
+  /* beach: waves rolling in, gulls */
+  { const n = src(brown, true), lp = biq('lowpass', 700), g = gain(0.12), lfo = ac.createOscillator(), lg = gain(0.08);
+    lfo.frequency.value = 0.18; lfo.connect(lg); lg.connect(g.gain); n.connect(lp); lp.connect(g); g.connect(comp);
+    g.gain.setTargetAtTime(0.25, at(st('d100')), 0.6); lp.frequency.setTargetAtTime(1400, at(st('d50')), 0.8); g.gain.setTargetAtTime(0, at(T_SPACE), 0.1);
+    n.start(at(0)); lfo.start(at(0)); n.stop(at(T_SPACE + 0.5)); lfo.stop(at(T_SPACE + 0.5)); }
+  for (let i = 0; i < 4; i++) { const tt = 0.6 + i * 1.7 + r() * 0.5; tone(at(tt), 1800, 0.18, 0.03, 'triangle', 1200); tone(at(tt + 0.22), 1700, 0.16, 0.025, 'triangle', 1150); }
+  for (const k of ['d50', 'd25']) for (let i = 0; i < 4; i++) noiseShot(at(st(k) + 0.5 + i * 1.1), 0.9, 'lowpass', 900, 0.7, 0.45, 0.15);
+  /* rising dread from the moment it starts falling */
+  { const g = gain(0); const fl = biq('lowpass', 900);
+    for (const [f, ty] of [[55, 'sawtooth'], [82.4, 'sawtooth'], [110, 'triangle']]) { const o = ac.createOscillator(); o.type = ty; o.frequency.setValueAtTime(f, at(T_FALL)); o.frequency.exponentialRampToValueAtTime(f * 1.5, at(T_IMPACT)); o.connect(fl); o.start(at(T_FALL)); o.stop(at(T_IMPACT + 0.05)); }
+    fl.connect(g); g.connect(comp);
+    g.gain.setValueAtTime(0, at(T_FALL)); g.gain.linearRampToValueAtTime(0.05, at(st('d192'))); g.gain.linearRampToValueAtTime(0.14, at(T_IMPACT - 0.05)); g.gain.setValueAtTime(0, at(T_IMPACT)); }
+  /* earthquakes + volcanoes at 25,000 km */
+  { const n = src(brown, true), lp = biq('lowpass', 80), g = gain(0); n.connect(lp); lp.connect(g); g.connect(comp);
+    g.gain.setTargetAtTime(0.9, at(st('d25')), 0.3); g.gain.setTargetAtTime(0, at(T_SPACE), 0.1); n.start(at(0)); n.stop(at(T_SPACE + 0.5)); }
+  for (let i = 0; i < 5; i++) thump(at(st('d25') + 0.6 + i * 0.8), 0.7, 70, 25, 0.7);
+  /* the Moon cracks */
+  for (let i = 0; i < 40; i++) noiseShot(at(T_BREAK + r() * 2.5), 0.02 + r() * 0.04, 'highpass', 1200, 0.7, 0.15 + r() * 0.2);
+  tone(at(T_BREAK), 90, 2.2, 0.35, 'sawtooth', 35); boom(at(T_BREAK), 0.6);
+  /* fireballs */
+  for (let i = 0; i < 6; i++) { const tt = at(st('rain') + 0.3 + i * 0.6); const fl = noiseShot(tt, 0.9, 'bandpass', 400, 1.2, 0.3, 0.4); fl.frequency.setValueAtTime(2500, tt); fl.frequency.exponentialRampToValueAtTime(300, tt + 0.9); }
+  /* IMPACT */
+  boom(at(T_IMPACT), 1.8); boom(at(T_IMPACT + 0.35), 1.3);
+  { const n = src(brown, true), lp = biq('lowpass', 120), g = gain(0.0001); n.connect(lp); lp.connect(g); g.connect(comp);
+    g.gain.setValueAtTime(0.0001, at(T_IMPACT)); g.gain.exponentialRampToValueAtTime(1.2, at(T_IMPACT + 0.3)); g.gain.exponentialRampToValueAtTime(0.25, at(st('lava') + 1)); g.gain.exponentialRampToValueAtTime(0.0001, at(st('ring') + 0.5));
+    n.start(at(T_IMPACT)); n.stop(at(st('ring') + 0.6)); }
+  /* lava bubbling */
+  for (let i = 0; i < 40; i++) thump(at(st('lava') + r() * stage('lava').dur), 0.12 + r() * 0.12, 160 + r() * 120, 60, 0.12);
+  /* space calm for the ring + fact */
+  { const g = gain(0); for (const f of [220, 277.2, 329.6]) { const o = ac.createOscillator(); o.frequency.value = f; o.connect(g); o.start(at(st('ring'))); o.stop(at(T_FLASH)); }
+    g.connect(comp); g.gain.setTargetAtTime(0.035, at(st('ring')), 0.8); }
+  for (const [k, f] of [[0, 659], [0.5, 784], [1.0, 988], [1.6, 1319]]) tone(at(st('fact') + 2.6 + k), f, 1.4, 0.05);
+  master.gain.setValueAtTime(0.85, at(T_FLASH - 0.01)); master.gain.setValueAtTime(0, at(T_FLASH)); master.gain.setValueAtTime(0.85, at(T_MORAL + 0.3));
+  for (const f of [880, 1320]) tone(at(T_MORAL + 0.35), f, 1.8, 0.25);
+}
+
+/* =====================  playback / recording  ===================== */
+const statusEl = document.getElementById('status');
+const playBtn = document.getElementById('play'), recBtn = document.getElementById('rec');
+const FIXED_T = params.has('t') ? parseFloat(params.get('t')) : null;
+if (params.has('clean')) document.body.classList.add('clean');
+let ac = null, T0 = 0, mode = null, rec = null, chunks2 = [], mime = '';
+async function start(record) {
+  if (mode) return;
+  playBtn.disabled = recBtn.disabled = true;
+  await shoutReady;
+  ac = new AudioContext({ sampleRate: 48000 }); await ac.resume();
+  const dests = [ac.destination]; let streamDest = null;
+  if (record) { streamDest = ac.createMediaStreamDestination(); dests.push(streamDest); }
+  T0 = ac.currentTime + 0.4; buildAudio(ac, T0, dests);
+  if (record) {
+    const vs = out.captureStream(30);
+    const stream = new MediaStream([...vs.getVideoTracks(), ...streamDest.stream.getAudioTracks()]);
+    mime = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm', 'video/mp4'].find(m => window.MediaRecorder && MediaRecorder.isTypeSupported(m)) || '';
+    rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 16e6, audioBitsPerSecond: 192000 });
+    chunks2 = []; rec.ondataavailable = e => { if (e.data.size) chunks2.push(e.data); };
+    rec.onstop = () => { const name = `moon_crash.${mime.includes('mp4') ? 'mp4' : 'webm'}`; const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(chunks2, { type: mime })); a.download = name; a.click(); statusEl.textContent = `saved ${name}`; };
+    rec.start(250);
+  }
+  mode = record ? 'rec' : 'play';
+}
+function finish() { if (rec && rec.state !== 'inactive') rec.stop(); rec = null; mode = null; ac.close(); ac = null; playBtn.disabled = recBtn.disabled = false; }
+playBtn.onclick = () => start(false); recBtn.onclick = () => start(true);
+function frame(t) {
+  if (t >= T_SPACE) { updateSpace(t); renderer.render(space, camS); } else { updateBeach(t); renderer.render(beach, camB); }
+  drawHUD(t);
+}
+function loop() {
+  requestAnimationFrame(loop);
+  const t = Math.max(0, FIXED_T ?? (mode && ac ? ac.currentTime - T0 : 0));
+  frame(t);
+  if (mode) { statusEl.textContent = `${mode === 'rec' ? '● REC' : '▶'} ${t.toFixed(1)} / ${DUR.toFixed(1)}s`; if (t > DUR + 0.2) finish(); }
+}
+loop();
+window.__louder = { buildAudio, DUR, frame, shoutReady, STAGES };
+</script>
+</body>
+</html>

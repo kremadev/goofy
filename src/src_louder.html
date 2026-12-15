@@ -1,0 +1,1273 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Louder Voice 3D</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;color:#fff;font-family:system-ui,sans-serif;overflow:hidden}
+  body{display:flex;align-items:center;justify-content:center}
+  #out{height:100vh;aspect-ratio:9/16;max-width:100vw;display:block;background:#111}
+  #ui{position:fixed;top:12px;left:12px;display:flex;gap:8px;z-index:2;flex-wrap:wrap}
+  button{font:600 14px system-ui,sans-serif;padding:9px 14px;border-radius:8px;border:0;cursor:pointer;background:#eee;color:#111}
+  button#rec{background:#e5383b;color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  #status{position:fixed;bottom:12px;left:12px;font:13px ui-monospace,monospace;opacity:.85;z-index:2}
+  body.clean #ui,body.clean #status{display:none}
+</style>
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}
+</script>
+</head>
+<body>
+<div id="ui">
+  <button id="play">▶ Preview</button>
+  <button id="rec">● Record video</button>
+</div>
+<canvas id="out" width="1080" height="1920"></canvas>
+<div id="status">ready</div>
+
+<script type="module">
+import * as THREE from 'three';
+
+/* ============================================================
+   What if your voice got 2x louder every minute?
+   ?short      -> ~31s cut (ends after Krakatoa)
+   ?t=12.5     -> render one still frame at that time
+   ?clean      -> hide the buttons
+   ============================================================ */
+const params = new URLSearchParams(location.search);
+const SHORT = params.has('short');
+
+/* =====================  helpers  ===================== */
+const W = 1080, H = 1920;
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+const smooth = x => { x = clamp(x); return x * x * (3 - 2 * x); };
+const lerp = (a, b, t) => a + (b - a) * t;
+function rng(seed) {
+  return () => {
+    seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+    let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+const UP = new THREE.Vector3(0, 1, 0);
+
+/* =====================  timeline  ===================== */
+// minute, dB, caption, long-cut seconds, short-cut seconds, extended-only
+const DEFS = [
+  [0, 60, "Normal talking", 3.2, 2.6],
+  [1, 70, "Vacuum cleaner", 2.3, 1.5],
+  [2, 80, "Busy traffic. People notice.", 2.3, 1.5],
+  [3, 90, "Lawnmower", 2.3, 1.5],
+  [4, 100, "Motorcycle. Everyone's staring.", 2.3, 1.5],
+  [5, 110, "Front row at a concert", 2.3, 1.5],
+  [6, 120, "Thunderclap. People run.", 2.3, 1.5],
+  [7, 130, "Jet engine, up close", 2.3, 1.5],
+  [8, 140, "Gunshot. Car alarms go off.", 2.3, 1.5],
+  [9, 150, "Eardrums rupture", 2.6, 1.7],
+  [11, 170, "Windows shatter", 3.4, 2.6],
+  [13, 190, "Lethal. To YOU.", 2.8, 1.8],
+  [14, 200, "That's not sound anymore.\nThat's a shockwave.", 4.2, 3.4],
+  [25, 310, "Krakatoa eruption level", 3.4, 2.2],
+  [28, 340, "The shockwave circles the Earth.\nSeveral times.", 5.0, 0, true],
+  [32, 380, "Earthquakes. Volcanoes wake up.", 4.5, 0, true],
+  [35, 410, "Earth's atmosphere gets\nblasted into space.", 4.6, 0, true],
+  [36, 0, "No air = no sound.\nFinally: silence.", 5.5, 0, true],
+];
+const STAGES = [];
+{
+  let s = 0;
+  for (const [m, db, label, dl, ds, ext] of DEFS) {
+    if (SHORT && ext) continue;
+    const d = SHORT ? ds : dl;
+    STAGES.push({ m, db, label, start: s, dur: d, silent: db === 0 });
+    s += d;
+  }
+}
+const stage = db => STAGES.find(x => x.db === db);
+const st = db => stage(db).start;
+const tsh = db => st(db) + 0.05;                  // when the shout of that minute starts
+function timeAtDb(d) { const s = STAGES.find(x => x.db >= d); return s ? s.start + 0.05 : 1e9; }
+
+const T_VOICE    = 0.6;
+const T_BRAKE    = st(120) + 0.35;
+const T_BIRDS    = st(130) + 0.25;
+const T_ALARM    = st(140) + 0.4;
+const T_GLASS    = st(170) + 0.3;
+const T_SHOCK    = st(200) + 0.4;
+const T_KRAK     = st(310) + 0.45;
+const T_CITY_END = st(310) + stage(310).dur;
+const T_GLOBE    = T_CITY_END;
+const T_SPACE    = SHORT ? 1e9 : st(0);           // the silent stage
+const T_FLASH    = SHORT ? T_CITY_END : st(0) + stage(0).dur;
+const T_MORAL    = T_FLASH + 0.45;
+const DUR        = T_MORAL + (SHORT ? 3.2 : 4.2);
+
+function stageIndex(t) { let i = 0; for (let k = 0; k < STAGES.length; k++) if (t >= STAGES[k].start) i = k; return i; }
+const dbRaw = t => STAGES[stageIndex(t)].db;
+function dbSmooth(t) {
+  const i = stageIndex(t); if (i === 0) return STAGES[0].db;
+  return lerp(STAGES[i - 1].db, STAGES[i].db, smooth((t - STAGES[i].start) / 0.35));
+}
+const loud = db => clamp((db - 60) / 130);
+function dbCss(db) {
+  if (db === 0) return '#9aa0a6';
+  const t = clamp((db - 60) / 140);
+  const a = [61, 220, 132], b = [255, 210, 63], c = [255, 59, 59];
+  const [p, q, k] = t < 0.5 ? [a, b, t * 2] : [b, c, (t - 0.5) * 2];
+  return `rgb(${p.map((v, i) => Math.round(lerp(v, q[i], k))).join(',')})`;
+}
+
+/* ---------- the shout clip ("BOMBOCLAT"), trimmed + embedded ---------- */
+const SHOUT_B64 = "__SHOUT_B64__";
+const SHOUT_TEXT = 'BOMBOCLAT!';
+let SHOUT_BUF = null, SHOUT_ENV = null, SHOUT_DUR = 1.33;
+const SHOUTS = [];
+for (const s of STAGES) {
+  if (s.silent) { SHOUTS.push({ t: s.start + 0.9, db: 0, rate: 1, silent: true }); continue; }
+  const L = clamp((s.db - 60) / 130);
+  const rate = s.db >= 310 ? Math.max(0.55, 0.78 - (s.db - 310) * 0.0025) : 1 + L * 0.12;
+  SHOUTS.push({ t: Math.max(s.start + 0.05, T_VOICE), db: s.db, rate });
+  if (s.db === 170) SHOUTS.push({ t: s.start + 1.8, db: s.db, rate });
+}
+const shoutLen = sh => SHOUT_DUR / sh.rate;
+function shoutAt(t) {
+  for (let i = SHOUTS.length - 1; i >= 0; i--) { const sh = SHOUTS[i]; if (t >= sh.t) return t < sh.t + shoutLen(sh) ? sh : null; }
+  return null;
+}
+function shoutEnv(t) {
+  const sh = shoutAt(t); if (!sh || !SHOUT_ENV) return 0;
+  const i = Math.floor((t - sh.t) * sh.rate * 100);
+  return SHOUT_ENV[Math.min(i, SHOUT_ENV.length - 1)] || 0;
+}
+async function loadShout() {
+  const bytes = Uint8Array.from(atob(SHOUT_B64), c => c.charCodeAt(0));
+  const oc = new OfflineAudioContext(1, 1, 48000);
+  SHOUT_BUF = await oc.decodeAudioData(bytes.buffer);
+  SHOUT_DUR = SHOUT_BUF.duration;
+  const d = SHOUT_BUF.getChannelData(0), w = Math.floor(SHOUT_BUF.sampleRate / 100);
+  const env = []; let mx = 0;
+  for (let i = 0; i < d.length; i += w) { let a = 0; for (let j = i; j < Math.min(i + w, d.length); j++) a += d[j] * d[j]; const r = Math.sqrt(a / w); env.push(r); mx = Math.max(mx, r); }
+  SHOUT_ENV = env.map(v => Math.pow(v / mx, 0.6));
+}
+const shoutReady = loadShout();
+
+/* =====================  renderer / city scene  ===================== */
+const out = document.getElementById('out');
+const ctx = out.getContext('2d');
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(1);
+renderer.setSize(W, H, false);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+const scene = new THREE.Scene();
+const SKY_CALM = new THREE.Color(0x8ecbff), SKY_ANGRY = new THREE.Color(0x6e1a1a), SKY_KRAK = new THREE.Color(0xff7a1a);
+scene.background = SKY_CALM.clone();
+scene.fog = new THREE.Fog(SKY_CALM.clone(), 45, 150);
+const camera = new THREE.PerspectiveCamera(50, W / H, 0.1, 400);
+
+const hemi = new THREE.HemisphereLight(0xdff0ff, 0x5a7a4a, 1.15);
+scene.add(hemi);
+const sun = new THREE.DirectionalLight(0xfff2dd, 2.3);
+sun.position.set(12, 26, 14);
+sun.target.position.set(0, 0, -6);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -32, right: 32, top: 32, bottom: -32, near: 1, far: 90 });
+sun.shadow.bias = -0.0006;
+scene.add(sun, sun.target);
+
+const matCache = {};
+const M = c => matCache[c] ??= new THREE.MeshStandardMaterial({ color: c, roughness: 0.85, flatShading: true });
+
+/* ---------- ground ---------- */
+{
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(400, 400), M(0x7cc46b));
+  ground.rotation.x = -Math.PI / 2; ground.receiveShadow = true; scene.add(ground);
+  const strip = (w, z, c, y) => {
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(400, w), M(c));
+    m.rotation.x = -Math.PI / 2; m.position.set(0, y, z); m.receiveShadow = true; scene.add(m);
+  };
+  strip(6, -9, 0x50555c, 0.012);
+  strip(1.5, -5.25, 0xc9c1ae, 0.01);
+  strip(1.5, -12.75, 0xc9c1ae, 0.01);
+  for (let x = -60; x <= 60; x += 4) {
+    const d = new THREE.Mesh(new THREE.PlaneGeometry(1.8, 0.18), M(0xf2f2f2));
+    d.rotation.x = -Math.PI / 2; d.position.set(x, 0.015, -9); scene.add(d);
+  }
+}
+
+/* ---------- people ---------- */
+const G = {
+  leg: new THREE.BoxGeometry(0.17, 0.75, 0.2).translate(0, -0.375, 0),
+  arm: new THREE.CapsuleGeometry(0.07, 0.42, 3, 6).translate(0, -0.28, 0),
+  body: new THREE.CapsuleGeometry(0.25, 0.45, 4, 8),
+  head: new THREE.IcosahedronGeometry(0.23, 1),
+  eye: new THREE.SphereGeometry(0.04, 8, 6),
+  mouth: new THREE.SphereGeometry(0.065, 12, 8),
+  phone: new THREE.BoxGeometry(0.1, 0.17, 0.025),
+};
+function makePerson(shirt, pants, skin) {
+  const g = new THREE.Group();
+  const add = (geo, mat, x, y, z, parent = g) => {
+    const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); m.castShadow = true; parent.add(m); return m;
+  };
+  const pivot = (x, y) => { const p = new THREE.Group(); p.position.set(x, y, 0); g.add(p); return p; };
+  const hipL = pivot(-0.11, 0.78), hipR = pivot(0.11, 0.78);
+  add(G.leg, M(pants), 0, 0, 0, hipL); add(G.leg, M(pants), 0, 0, 0, hipR);
+  add(G.body, M(shirt), 0, 1.12, 0);
+  const shL = pivot(-0.33, 1.38), shR = pivot(0.33, 1.38);
+  add(G.arm, M(shirt), 0, 0, 0, shL); add(G.arm, M(shirt), 0, 0, 0, shR);
+  const head = add(G.head, M(skin), 0, 1.66, 0);
+  const eyes = [add(G.eye, M(0x111111), -0.08, 0.05, 0.2, head), add(G.eye, M(0x111111), 0.08, 0.05, 0.2, head)];
+  const mouth = add(G.mouth, M(0x2a0a0a), 0, -0.08, 0.2, head);
+  mouth.scale.set(1, 0.45, 0.45);
+  return { g, hipL, hipR, shL, shR, head, mouth, eyes };
+}
+
+const hero = makePerson(0xff6b2c, 0x1d3557, 0xf1c27d);
+hero.g.scale.setScalar(1.15);
+scene.add(hero.g);
+const MOUTH = new THREE.Vector3(0, 1.8, 0.32);
+
+const SHIRTS = [0x4ea8de, 0x80ed99, 0xffd166, 0xef476f, 0x9b5de5, 0x06d6a0, 0xf4a261, 0x2a9d8f, 0xa8dadc, 0xe9c46a];
+const PANTS = [0x264653, 0x333333, 0x5c4d3c, 0x1d3557, 0x6d597a];
+const SKINS = [0xf1c27d, 0xe0ac69, 0xc68642, 0x8d5524, 0xffdbac];
+
+function glyphMat(ch, color) {
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const x = c.getContext('2d');
+  x.font = '900 112px sans-serif'; x.textAlign = 'center'; x.textBaseline = 'middle';
+  x.lineWidth = 16; x.lineJoin = 'round'; x.strokeStyle = '#000'; x.strokeText(ch, 64, 70);
+  x.fillStyle = color; x.fillText(ch, 64, 70);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
+  return new THREE.SpriteMaterial({ map: t });
+}
+const exMat = glyphMat('!', '#ffd23f'), qMat = glyphMat('?', '#ffffff');
+
+const GRAV = 20;
+const npcs = [];
+{
+  const r = rng(42);
+  while (npcs.length < 36) {
+    const x = lerp(-12, 12, r()), z = lerp(-16, 4, r());
+    if (Math.hypot(x, z) < 2.8) continue;
+    if (Math.abs(x) < 3.5 && z > -0.5) continue;              // keep the close-up clear
+    if (npcs.some(n => Math.hypot(n.x - x, n.z - z) < 1.2)) continue;
+    const p = makePerson(SHIRTS[npcs.length % SHIRTS.length], PANTS[Math.floor(r() * PANTS.length)], SKINS[Math.floor(r() * SKINS.length)]);
+    const d = Math.hypot(x, z);
+    const ex = new THREE.Sprite(exMat), q = new THREE.Sprite(qMat);
+    ex.position.set(0, 2.3, 0); q.position.set(0, 2.3, 0); ex.visible = q.visible = false;
+    p.g.add(ex, q);
+    const phone = new THREE.Mesh(G.phone, M(0x111111)); phone.position.set(0, -0.62, 0.06); phone.visible = false; p.shR.add(phone);
+    scene.add(p.g);
+    const s = r();
+    const ra = Math.atan2(x, z) + (r() - 0.5) * 0.8;          // run direction, roughly away
+    const vy = 6 + r() * 4, tf = 2 * vy / GRAV;
+    npcs.push({
+      ...p, ex, q, phone, x, z, dx: x / d, dz: z / d, out: Math.atan2(x, z),
+      rdx: Math.sin(ra), rdz: Math.cos(ra), ra,
+      ph: r() * 6.28, vw: 0.35 + r() * 0.25, vr: 2.0 + r() * 0.8,
+      tN: timeAtDb(70 + Math.ceil(s * 3) * 10) + 0.25 + r() * 0.9,     // notices
+      tE: timeAtDb(100 + Math.ceil(s * 2) * 10) + 0.3 + r() * 0.6,     // covers ears
+      tF: timeAtDb(120 + Math.ceil(s * 1) * 10) + 0.3 + r() * 0.5,     // runs
+      tC: st(150) + 0.15 + r() * 0.5,                                  // collapses
+      filmer: false,
+      vh: 8 + r() * 6, vy, tf, flips: Math.floor(r() * 2),
+    });
+  }
+  for (const n of npcs) n.tF = Math.max(n.tF, n.tE + 0.5);
+  // pick 4 visible people for speech bubbles + 3 extra filmers
+  const vis = npcs.map((n, i) => ({ n, i, d: Math.hypot(n.x, n.z + 3) }))
+    .filter(c => Math.abs(c.n.x) > 2 && Math.abs(c.n.x) < 8.5 && c.n.z < 1 && c.n.z > -9.5)
+    .sort((a, b) => a.d - b.d).map(c => c.n);
+  const pool = vis.length >= 4 ? vis : [...vis, ...npcs.filter(n => !vis.includes(n))];
+  const [b0, b1, b2, b3] = pool;
+  b0.tN = tsh(70) + 0.4;
+  b1.tN = tsh(80) + 0.6; b1.filmer = true;
+  b2.tN = tsh(80) + 0.3; b2.tE = tsh(100) + 0.4; b2.tF = tsh(120) + 0.5;
+  b3.tN = tsh(90) + 0.3; b3.tE = tsh(110) + 0.4; b3.tF = tsh(140) + 0.3;
+  npcs.filter(n => ![b0, b1, b2, b3].includes(n)).slice(0, 3).forEach(n => { n.filmer = true; });
+  for (const n of npcs) if (n.filmer) { n.tE = 1e9; n.tF = 1e9; n.phone.visible = true; }
+  var BUBBLES = [
+    { who: b0, text: 'bro?', t: tsh(80) + 0.5, dur: 1.6 },
+    { who: b1, text: 'this is going viral', t: tsh(100) + 0.35, dur: 1.9 },
+    { who: b2, text: 'SHUT UP!!', t: tsh(110) + 0.3, dur: 1.6 },
+    { who: b3, text: 'MY EAAARS', t: tsh(130) + 0.3, dur: 1.6 },
+  ];
+}
+
+/* ---------- cars ---------- */
+const cars = [];
+{
+  const r = rng(77);
+  const COLS = [0xe63946, 0x457b9d, 0xffb703, 0xf1faee, 0x2a9d8f];
+  const bodyG = new THREE.BoxGeometry(3.6, 0.8, 1.7).translate(0, 0.7, 0);
+  const cabG = new THREE.BoxGeometry(2, 0.65, 1.5).translate(-0.2, 1.42, 0);
+  const wheelG = new THREE.CylinderGeometry(0.36, 0.36, 0.3, 12).rotateX(Math.PI / 2);
+  const lightG = new THREE.BoxGeometry(0.06, 0.2, 0.35);
+  for (let i = 0; i < 5; i++) {
+    const g = new THREE.Group();
+    const mk = (geo, mat, x = 0, y = 0, z = 0) => { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); m.castShadow = true; g.add(m); return m; };
+    mk(bodyG, M(COLS[i])); mk(cabG, M(0x22303c));
+    for (const [x, z] of [[1.15, 0.85], [1.15, -0.85], [-1.15, 0.85], [-1.15, -0.85]]) mk(wheelG, M(0x161616), x, 0.36, z);
+    const lightMat = new THREE.MeshStandardMaterial({ color: 0xfff3b0, emissive: 0x000000 });
+    mk(lightG, lightMat, 1.81, 0.8, 0.55); mk(lightG, lightMat, 1.81, 0.8, -0.55);
+    mk(lightG, lightMat, -1.81, 0.8, 0.55); mk(lightG, lightMat, -1.81, 0.8, -0.55);
+    scene.add(g);
+    const lane = i % 2, dir = lane ? -1 : 1;
+    const vy = 5 + r() * 3;
+    cars.push({ g, lightMat, dir, z: lane ? -10.4 : -7.6, x0: -48 + i * 21 + r() * 6, v: 5.5 + r() * 2.5,
+      tB: T_BRAKE + r() * 0.4, vh: 6 + r() * 4, vy, tf: 2 * vy / GRAV, ph: r() * 6 });
+  }
+}
+const wrapX = x => ((x + 60) % 120 + 120) % 120 - 60;
+function carX(c, t) {
+  const d = t < c.tB ? c.v * t : c.v * c.tB + c.v * 0.45 * (1 - Math.exp(-(t - c.tB) / 0.45));
+  return wrapX(c.x0 + c.dir * d);
+}
+
+/* ---------- trees + birds ---------- */
+const trees = [];
+{
+  const r = rng(7);
+  const trunkG = new THREE.CylinderGeometry(0.12, 0.18, 1.3, 6).translate(0, 0.65, 0);
+  const leafA = new THREE.IcosahedronGeometry(0.95, 0).translate(0, 1.8, 0);
+  const leafB = new THREE.IcosahedronGeometry(0.65, 0).translate(0, 2.55, 0);
+  while (trees.length < 34) {
+    const a = r() * Math.PI * 2, R = 6 + r() * 28;
+    const x = Math.sin(a) * R, z = Math.cos(a) * R;
+    if (Math.abs(x) < 4 && z > -2) continue;
+    if (z < -6.5 && z > -14) continue;
+    const g = new THREE.Group();
+    const mk = (geo, c) => { const m = new THREE.Mesh(geo, M(c)); m.castShadow = true; g.add(m); };
+    mk(trunkG, 0x7a5230); mk(leafA, r() < 0.5 ? 0x3f9b4f : 0x4caf50); mk(leafB, 0x5cbf60);
+    const sc = 0.9 + r() * 0.8;
+    g.scale.setScalar(sc);
+    g.position.set(x, 0, z); scene.add(g);
+    const d = Math.hypot(x, z);
+    const vy = 8 + r() * 5;
+    trees.push({ g, x, z, d, sc, dx: x / d, dz: z / d, vh: 10 + r() * 8, vy, spin: 2 + r() * 4 });
+  }
+}
+const birds = [];
+{
+  const r = rng(123);
+  const wingG = new THREE.BoxGeometry(0.42, 0.03, 0.16).translate(0.21, 0, 0);
+  const bodyG = new THREE.ConeGeometry(0.07, 0.3, 5).rotateX(Math.PI / 2);
+  const homes = [...trees].sort((a, b) => Math.hypot(a.x, a.z + 4) - Math.hypot(b.x, b.z + 4)).slice(0, 6);
+  for (const tr of homes) for (let k = 0; k < 6; k++) {
+    const g = new THREE.Group();
+    const wl = new THREE.Mesh(wingG, M(0x1f1f24)), wr = new THREE.Mesh(wingG, M(0x1f1f24));
+    wl.scale.x = -1; g.add(wl, wr, new THREE.Mesh(bodyG, M(0x1f1f24)));
+    g.visible = false; scene.add(g);
+    const p0 = new THREE.Vector3(tr.x + (r() - 0.5), 2.6 * tr.sc + r() * 0.5, tr.z + (r() - 0.5));
+    const v = new THREE.Vector3(tr.dx * (3 + r() * 3) + (r() - 0.5) * 3, 3 + r() * 2.5, tr.dz * (3 + r() * 3) + (r() - 0.5) * 3);
+    birds.push({ g, wl, wr, p0, v, t0: T_BIRDS + r() * 0.5, ph: r() * 6 });
+  }
+}
+
+/* ---------- buildings + windows ---------- */
+const buildings = [];
+const winData = [];
+{
+  const r = rng(1337);
+  const COLORS = [0xf4e1c1, 0xe8b4a0, 0xb8c4d6, 0xd8d0f0, 0xf2c57c, 0xc9e4ca, 0xe0e0e0];
+  const n = 13;
+  for (let i = 0; i < n; i++) {
+    const a = lerp(-0.95, 0.95, i / (n - 1)) + (r() - 0.5) * 0.06;
+    const R = 24 + r() * 9;
+    const x = Math.sin(a) * R, z = -Math.cos(a) * R;
+    const w = 5 + r() * 3, d = 5 + r() * 2, h = 8 + r() * 14;
+    const g = new THREE.Group();
+    const box = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), M(COLORS[i % COLORS.length]));
+    box.position.y = h / 2; box.castShadow = true; box.receiveShadow = true; g.add(box);
+    const roof = new THREE.Mesh(new THREE.BoxGeometry(w + 0.3, 0.4, d + 0.3), M(0x6b6b6b));
+    roof.position.y = h + 0.2; roof.castShadow = true; g.add(roof);
+    g.position.set(x, 0, z);
+    g.rotation.y = Math.atan2(-x, -z);
+    scene.add(g);
+    g.updateMatrixWorld(true);
+    const dist = Math.hypot(x, z);
+    buildings.push({ g, x, z, dx: x / dist, dz: z / dist, dist, vh: 5 + r() * 6, vy: 6 + r() * 5, spin: (r() - 0.5) * 2 });
+    const front = new THREE.Vector3(0, 0, 1).applyQuaternion(g.quaternion);
+    const cols = Math.floor(w / 1.4), rows = Math.floor((h - 1.5) / 2);
+    for (let cx = 0; cx < cols; cx++) for (let ry = 0; ry < rows; ry++) {
+      const local = new THREE.Vector3(-w / 2 + (cx + 0.5) * (w / cols), 1.6 + ry * 2, d / 2 + 0.05);
+      const pos = local.clone().applyMatrix4(g.matrixWorld);
+      winData.push({
+        pos, quat: g.quaternion.clone(), front,
+        hit: T_GLASS + r() * 0.2,
+        v: front.clone().multiplyScalar(4 + r() * 6).add(new THREE.Vector3((r() - 0.5) * 3, 2 + r() * 4, (r() - 0.5) * 3)),
+        axis: new THREE.Vector3(r() - 0.5, r() - 0.5, r() - 0.5).normalize(), spin: 4 + r() * 10,
+      });
+    }
+  }
+}
+const winGeo = new THREE.BoxGeometry(0.8, 1.1, 0.06);
+const glass = new THREE.InstancedMesh(winGeo,
+  new THREE.MeshStandardMaterial({ color: 0xbfe6ff, emissive: 0x1d3a52, metalness: 0.3, roughness: 0.15 }), winData.length);
+const holes = new THREE.InstancedMesh(new THREE.BoxGeometry(0.8, 1.1, 0.02), M(0x1b1f2a), winData.length);
+{
+  const m4 = new THREE.Matrix4();
+  winData.forEach((wd, i) => {
+    m4.compose(wd.pos.clone().addScaledVector(wd.front, -0.035), wd.quat, new THREE.Vector3(1, 1, 1));
+    holes.setMatrixAt(i, m4);
+  });
+}
+scene.add(glass, holes);
+
+/* ---------- clouds ---------- */
+const clouds = [];
+{
+  const r = rng(99);
+  const cg = new THREE.IcosahedronGeometry(1, 1);
+  const cm = new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0x666666, flatShading: true, roughness: 1 });
+  for (let i = 0; i < 9; i++) {
+    const g = new THREE.Group();
+    const k = 3 + Math.floor(r() * 3);
+    for (let j = 0; j < k; j++) {
+      const s = new THREE.Mesh(cg, cm); const sc = 1.6 + r() * 1.6;
+      s.scale.set(sc, sc * 0.75, sc); s.position.set(j * 1.9 - k, r() * 0.8, r() * 1.2); g.add(s);
+    }
+    const x = lerp(-40, 40, r()), y = 18 + r() * 10, z = -20 - r() * 40;
+    g.position.set(x, y, z); scene.add(g);
+    clouds.push({ g, x, y, z, side: Math.sign(x) || 1 });
+  }
+}
+
+/* ---------- sound-wave rings + shockwave fx ---------- */
+const RING_N = 8, PERIOD = 0.18, LIFE = 1.3;
+const ringGeo = new THREE.TorusGeometry(1, 0.045, 8, 64);
+const rings = Array.from({ length: RING_N }, () => {
+  const m = new THREE.Mesh(ringGeo, new THREE.MeshBasicMaterial({ transparent: true, depthWrite: false }));
+  m.visible = false; scene.add(m); return m;
+});
+const shockSphere = new THREE.Mesh(new THREE.SphereGeometry(1, 40, 20),
+  new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide }));
+const krakSphere = new THREE.Mesh(new THREE.SphereGeometry(1, 40, 20),
+  new THREE.MeshBasicMaterial({ color: 0xffb347, transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide }));
+const dust = new THREE.Mesh(new THREE.RingGeometry(0.85, 1, 64).rotateX(-Math.PI / 2),
+  new THREE.MeshBasicMaterial({ color: 0xf3eadb, transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide }));
+dust.position.y = 0.05;
+scene.add(shockSphere, krakSphere, dust);
+
+/* ---------- city camera path ---------- */
+const CAM = [
+  [0, [1.2, 1.9, 4.6], [0, 1.4, 0]],
+  [stage(60).dur, [1.5, 2.2, 5.8], [0, 1.0, 0]],
+  [st(100), [2.4, 3.4, 10.5], [0, -0.4, -2.5]],
+  [st(120) + 0.6, [3, 5.6, 17.5], [0, -1.6, -6]],
+  [st(150) + 0.4, [3, 5.6, 17.5], [0, -1.6, -6]],
+  [st(170) + 0.5, [2.5, 4.2, 13.5], [0, -1.2, -5]],
+  [st(200), [2.5, 4.4, 14], [0, -1.2, -5]],
+  [st(200) + 1.2, [4, 12, 24], [0, -5, -8]],
+  [T_CITY_END, [5, 16, 32], [0, -4, -10]],
+];
+function pathAt(keys, t) {
+  let i = 0; while (i < keys.length - 2 && t >= keys[i + 1][0]) i++;
+  const [t0, p0, l0] = keys[i], [t1, p1, l1] = keys[i + 1];
+  const k = smooth((t - t0) / (t1 - t0));
+  return [p0.map((v, j) => lerp(v, p1[j], k)), l0.map((v, j) => lerp(v, l1[j], k))];
+}
+function shakeAmp(t, db) {
+  let a = db >= 110 ? (db - 110) / 80 * 0.2 : 0;
+  if (t > T_SHOCK) a = 0.15 + 0.75 * Math.exp(-(t - T_SHOCK) * 1.2);
+  if (t > T_KRAK) a = 0.3 + 1.4 * Math.exp(-(t - T_KRAK) * 0.8);
+  return a;
+}
+
+/* =====================  space scene (extended cut)  ===================== */
+const space = new THREE.Scene();
+space.background = new THREE.Color(0x03040c);
+const spaceCam = new THREE.PerspectiveCamera(50, W / H, 0.1, 2000);
+space.add(new THREE.AmbientLight(0xffffff, 0.25));
+const sunS = new THREE.DirectionalLight(0xffffff, 2.6); sunS.position.set(20, 10, 25); space.add(sunS);
+{
+  const r = rng(5150), n = 1800, pos = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) {
+    const u = r() * 2 - 1, a = r() * Math.PI * 2, s = Math.sqrt(1 - u * u);
+    pos.set([Math.cos(a) * s * 600, u * 600, Math.sin(a) * s * 600], i * 3);
+  }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  space.add(new THREE.Points(g, new THREE.PointsMaterial({ color: 0xffffff, size: 2.2, sizeAttenuation: false })));
+}
+const R_E = 10;
+const earth = new THREE.Group();
+space.add(earth);
+function hash3(x, y, z) { const s = Math.sin(x * 127.1 + y * 311.7 + z * 74.7) * 43758.5453; return s - Math.floor(s); }
+function vnoise(x, y, z) {
+  const xi = Math.floor(x), yi = Math.floor(y), zi = Math.floor(z);
+  const f = v => v * v * (3 - 2 * v), xf = f(x - xi), yf = f(y - yi), zf = f(z - zi);
+  let v = 0;
+  for (let a = 0; a < 2; a++) for (let b = 0; b < 2; b++) for (let c = 0; c < 2; c++)
+    v += hash3(xi + a, yi + b, zi + c) * (a ? xf : 1 - xf) * (b ? yf : 1 - yf) * (c ? zf : 1 - zf);
+  return v;
+}
+const fbm = (x, y, z) => vnoise(x, y, z) * 0.55 + vnoise(x * 2.1, y * 2.1, z * 2.1) * 0.3 + vnoise(x * 4.3, y * 4.3, z * 4.3) * 0.15;
+const isLand = v => fbm(v.x * 0.17 + 3, v.y * 0.17, v.z * 0.17) > 0.52;
+{
+  const geo = new THREE.IcosahedronGeometry(R_E, 18);
+  const p = geo.attributes.position, col = new Float32Array(p.count * 3);
+  const c = new THREE.Color(), v = new THREE.Vector3();
+  for (let i = 0; i < p.count; i += 3) {
+    v.set(0, 0, 0);
+    for (let k = 0; k < 3; k++) v.x += p.getX(i + k) / 3, v.y += p.getY(i + k) / 3, v.z += p.getZ(i + k) / 3;
+    const n = fbm(v.x * 0.17 + 3, v.y * 0.17, v.z * 0.17);
+    if (Math.abs(v.y) > R_E * 0.88) c.set(0xf4f7fb);
+    else if (n > 0.52) c.set(n > 0.6 ? 0x8a7a4a : 0x4f9a44);
+    else c.set(n > 0.48 ? 0x3a86c8 : 0x1f5fa8);
+    for (let k = 0; k < 3; k++) col.set([c.r, c.g, c.b], (i + k) * 3);
+  }
+  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  earth.add(new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ vertexColors: true, flatShading: true, roughness: 0.9 })));
+}
+const atmo = new THREE.Mesh(new THREE.SphereGeometry(R_E * 1.06, 48, 32),
+  new THREE.MeshBasicMaterial({ color: 0x7ec8ff, transparent: true, opacity: 0.22, blending: THREE.AdditiveBlending, depthWrite: false }));
+earth.add(atmo);
+const SRC = new THREE.Vector3(0.18, 0.5, 0.85).normalize();       // where he's standing (local to earth)
+// shockwave ring that laps the planet
+const ringGroup = new THREE.Group(); ringGroup.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), SRC); earth.add(ringGroup);
+const lapRings = [0, 1].map(i => {
+  const m = new THREE.Mesh(new THREE.TorusGeometry(1, 0.012, 6, 128),
+    new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: i ? 0.35 : 0.9, depthWrite: false }));
+  ringGroup.add(m); return m;
+});
+const RING_SPEED = 1.6;  // rad / s along the surface
+// cracks + volcanoes
+const cracks = [];
+{
+  const r = rng(808);
+  const mat = new THREE.MeshBasicMaterial({ color: 0xff5a00 });
+  for (let i = 0; i < 18; i++) {
+    let p = new THREE.Vector3(r() - 0.5, r() - 0.5, r() - 0.5).normalize();
+    if (p.dot(SRC) < -0.2) p.lerp(SRC, 0.6).normalize();
+    let dir = new THREE.Vector3(r() - 0.5, r() - 0.5, r() - 0.5).cross(p).normalize();
+    const pts = [];
+    for (let k = 0; k < 26; k++) {
+      pts.push(p.clone().multiplyScalar(R_E * 1.006));
+      dir.add(new THREE.Vector3(r() - 0.5, r() - 0.5, r() - 0.5).multiplyScalar(0.5)).cross(p).cross(p).negate().normalize();
+      p = p.clone().addScaledVector(dir, 0.06).normalize();
+    }
+    const geo = new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 60, 0.07, 4, false);
+    const m = new THREE.Mesh(geo, mat); m.visible = false; earth.add(m);
+    cracks.push({ m, n: geo.index.count, delay: r() * 2.2 });
+  }
+}
+const glowTex = (() => {
+  const c = document.createElement('canvas'); c.width = c.height = 64;
+  const x = c.getContext('2d'), g = x.createRadialGradient(32, 32, 0, 32, 32, 32);
+  g.addColorStop(0, 'rgba(255,240,180,1)'); g.addColorStop(0.3, 'rgba(255,120,20,0.9)'); g.addColorStop(1, 'rgba(255,60,0,0)');
+  x.fillStyle = g; x.fillRect(0, 0, 64, 64);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+})();
+const volcanoes = [];
+{
+  const r = rng(909);
+  while (volcanoes.length < 12) {
+    const p = new THREE.Vector3(r() - 0.5, r() - 0.5, r() - 0.5).normalize().multiplyScalar(R_E);
+    if (!isLand(p) && r() < 0.8) continue;
+    const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTex, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true }));
+    s.position.copy(p.multiplyScalar(1.02)); s.visible = false; earth.add(s);
+    volcanoes.push({ s, t0: 0.5 + volcanoes.length * 0.28, ph: r() * 6 });
+  }
+}
+// atmosphere particles blasting off
+const AP_N = 1500;
+const apDir = [], apSpd = [];
+const apPos = new Float32Array(AP_N * 3);
+{
+  const r = rng(4242);
+  for (let i = 0; i < AP_N; i++) {
+    const u = r() * 2 - 1, a = r() * Math.PI * 2, s = Math.sqrt(1 - u * u);
+    apDir.push(new THREE.Vector3(Math.cos(a) * s, u, Math.sin(a) * s)); apSpd.push(5 + r() * 14);
+  }
+}
+const apGeo = new THREE.BufferGeometry(); apGeo.setAttribute('position', new THREE.BufferAttribute(apPos, 3));
+const apMat = new THREE.PointsMaterial({ color: 0xaee0ff, size: 3, sizeAttenuation: false, transparent: true, opacity: 0, depthWrite: false });
+const atmoParticles = new THREE.Points(apGeo, apMat); atmoParticles.visible = false; earth.add(atmoParticles);
+// the silent ending: him on a rock in space
+const ROCK = new THREE.Vector3(6.5, 2, 23);
+const rockSet = new THREE.Group(); rockSet.position.copy(ROCK); space.add(rockSet);
+{
+  const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(1.6, 0), M(0x6d6d73));
+  rock.scale.set(1.3, 0.55, 1.1); rockSet.add(rock);
+}
+const hero2 = makePerson(0xff6b2c, 0x1d3557, 0xf1c27d);
+hero2.g.scale.setScalar(0.9); hero2.g.position.set(0, 0.75, 0); hero2.g.rotation.y = 0.5; rockSet.add(hero2.g);
+const SPACE_CAM = [
+  [T_GLOBE, [0, 7, 42], [0, 0, 0]],
+  [SHORT ? T_GLOBE + 1 : st(380), [7, 5, 34], [0, 0, 0]],
+  [SHORT ? T_GLOBE + 2 : st(410), [3, 4, 31], [0, 0, 0]],
+  [SHORT ? T_GLOBE + 3 : T_SPACE, [0, 9, 50], [0, 0, 0]],
+];
+
+/* =====================  per-frame update (pure function of t)  ===================== */
+const qY = new THREE.Quaternion(), qT = new THREE.Quaternion(), ax = new THREE.Vector3();
+const m4 = new THREE.Matrix4(), tmpQ = new THREE.Quaternion(), ONE = new THREE.Vector3(1, 1, 1), ZERO_S = new THREE.Vector3(0, 0, 0);
+const tmpP = new THREE.Vector3();
+const inSpace = t => !SHORT && t >= T_GLOBE;
+
+function npcPos(n, t) {
+  const walk = Math.min(t, n.tN);
+  let x = n.x + n.dx * n.vw * walk, z = n.z + n.dz * n.vw * walk;
+  const runT = Math.max(0, Math.min(t, n.tC) - (n.tF + 0.25));
+  x += n.rdx * n.vr * runT; z += n.rdz * n.vr * runT;
+  return [x, z, runT];
+}
+
+function updateCity(t) {
+  const db = Math.min(dbSmooth(t), 200);
+  const L = loud(db);
+
+  const angry = clamp((db - 80) / 110);
+  const sky = SKY_CALM.clone().lerp(SKY_ANGRY, angry);
+  if (t > T_KRAK) sky.lerp(SKY_KRAK, smooth((t - T_KRAK) / 0.6));
+  scene.background.copy(sky); scene.fog.color.copy(sky);
+  hemi.color.copy(new THREE.Color(0xdff0ff).lerp(new THREE.Color(0xff8a7a), angry * 0.7));
+
+  // hero
+  const env = t < T_SHOCK ? shoutEnv(t) : 1;
+  hero.mouth.scale.set(1 + L * 1.6 * (0.4 + env * 0.6), 0.25 + (0.6 + L * 2.2) * env, 0.45);
+  hero.g.rotation.x = 0.12 * L * (0.5 + env * 0.5);
+  hero.shL.rotation.z = -(0.15 + L * 1.1); hero.shR.rotation.z = 0.15 + L * 1.1;
+  hero.shL.rotation.x = hero.shR.rotation.x = -0.3 * L;
+  hero.head.position.x = Math.sin(t * 43) * 0.012 * L;
+  hero.head.rotation.x = -0.2 * L;
+  const woozy = smooth((t - st(190) - 0.6) / 0.5) * (1 - smooth((t - st(200)) / 0.3));   // "lethal. to you."
+  hero.g.rotation.z = Math.sin(t * 5) * 0.12 * woozy;
+  hero.g.position.z = -0.3 * woozy;
+  hero.eyes.forEach(e => e.scale.set(1, 1 - 0.75 * woozy, 1));
+
+  // crowd
+  for (const n of npcs) {
+    let [x, z, runT] = npcPos(n, t);
+    const running = runT > 0 && t < n.tC;
+    const face = n.out + Math.PI * (smooth((t - n.tN) / 0.4) - smooth((t - n.tF) / 0.25)) + (running ? n.ra - n.out : 0) * smooth((t - n.tF - 0.25) / 0.2);
+    const hopK = (t - n.tN) / 0.4;
+    let y = hopK > 0 && hopK < 1 ? Math.sin(hopK * Math.PI) * 0.25 : 0;
+    const walking = t < n.tN;
+    const swing = walking ? Math.sin(t * 7 + n.ph) * 0.5 : running ? Math.sin(t * 15 + n.ph) * 0.95 : 0;
+    n.hipL.rotation.x = swing; n.hipR.rotation.x = -swing;
+    const ears = smooth((t - n.tE) / 0.25);
+    n.shL.rotation.x = -swing * 0.8 * (1 - ears) - 0.3 * ears;
+    n.shR.rotation.x = swing * 0.8 * (1 - ears) - 0.3 * ears;
+    n.shL.rotation.z = -2.75 * ears; n.shR.rotation.z = 2.75 * ears;
+    if (n.filmer) { const f = smooth((t - n.tN - 0.2) / 0.3); n.shR.rotation.x = lerp(n.shR.rotation.x, -1.5, f); n.shR.rotation.z = 0.1 * f; }
+    n.head.rotation.y = Math.sin(t * 13 + n.ph) * 0.35 * ears;
+    n.mouth.scale.set(1 + ears * 0.4, 0.45 + ears * 1.1 + smooth((t - n.tN) / 0.3) * 0.3 * (1 - ears), 0.45);
+    n.q.visible = t > n.tN + 0.15 && t < Math.min(n.tE, n.tN + 1.8, n.tC);
+    n.ex.visible = t >= n.tE && t < Math.min(n.tF + 1.2, n.tC);
+    const popAge = t - (n.q.visible ? n.tN + 0.15 : n.tE);
+    const pop = 0.55 * (1 + 0.5 * Math.max(0, 1 - popAge / 0.2));
+    n.q.scale.setScalar(pop); n.ex.scale.setScalar(pop);
+
+    // collapse at 150 dB (fall backwards relative to facing)
+    let tilt = Math.PI / 2 * smooth((t - n.tC) / 0.35) ** 2;
+    ax.set(-Math.cos(face), 0, Math.sin(face));
+    y += 0.22 * Math.sin(tilt);
+    // shockwave flight
+    const d = Math.hypot(x, z), hit = T_SHOCK + d / 35, age = t - hit;
+    if (age > 0) {
+      const a = Math.min(age, n.tf), dx = x / d, dz = z / d;
+      x += dx * n.vh * a; z += dz * n.vh * a;
+      if (age >= n.tf) { const sl = Math.min(age - n.tf, 0.4); x += dx * n.vh * 0.25 * sl; z += dz * n.vh * 0.25 * sl; }
+      tilt = Math.PI / 2 + Math.PI * 2 * (1 + n.flips) * a / n.tf;
+      ax.set(dz, 0, -dx);
+      y = n.vy * a - 0.5 * GRAV * a * a + 0.22 * Math.abs(Math.sin(tilt));
+      n.q.visible = n.ex.visible = false;
+    }
+    n.g.position.set(x, Math.max(y, 0), z);
+    qY.setFromAxisAngle(UP, face);
+    qT.setFromAxisAngle(ax, tilt);
+    n.g.quaternion.multiplyQuaternions(qT, qY);
+  }
+
+  // cars: drive, brake at 120, alarms at 140, flipped at 200
+  const alarmOn = t > T_ALARM && t < T_SHOCK + 0.6 && Math.sin(t * 14) > 0;
+  for (const c of cars) {
+    let x = carX(c, t), y = 0, tilt = 0;
+    const d = Math.hypot(x, c.z), hit = T_SHOCK + d / 35, age = t - hit;
+    if (age > 0) {
+      x = carX(c, hit);
+      const dx = x / Math.hypot(x, c.z), dz = c.z / Math.hypot(x, c.z);
+      const a = Math.min(age, c.tf);
+      x += dx * c.vh * a;
+      const z = c.z + dz * c.vh * a;
+      tilt = Math.PI * a / c.tf;
+      y = Math.max(0, c.vy * a - 0.5 * GRAV * a * a) + 1.8 * (1 - Math.cos(tilt)) / 2;
+      c.g.position.set(x, y, z);
+      qY.setFromAxisAngle(UP, c.dir > 0 ? 0 : Math.PI);
+      qT.setFromAxisAngle(ax.set(dz, 0, -dx), tilt);
+      c.g.quaternion.multiplyQuaternions(qT, qY);
+    } else {
+      c.g.position.set(x, 0, c.z);
+      c.g.quaternion.setFromAxisAngle(UP, c.dir > 0 ? 0 : Math.PI);
+      c.g.position.y = t > c.tB && t < c.tB + 0.35 ? Math.sin((t - c.tB) / 0.35 * Math.PI) * 0.06 : 0;   // brake dip
+    }
+    c.lightMat.emissive.setHex(alarmOn ? 0xffaa00 : 0x000000);
+  }
+
+  // trees: bend on shockwave, uproot on Krakatoa
+  for (const tr of trees) {
+    let tilt = 0, x = tr.x, z = tr.z, y = 0;
+    const ageS = t - (T_SHOCK + tr.d / 35);
+    if (ageS > 0) tilt = 0.85 * smooth(ageS / 0.1) * Math.exp(-2.2 * ageS) * Math.cos(ageS * 7);
+    const ageK = t - (T_KRAK + tr.d / 45);
+    if (ageK > 0) {
+      x += tr.dx * tr.vh * ageK; z += tr.dz * tr.vh * ageK;
+      y = Math.max(0, tr.vy * ageK - 0.5 * GRAV * 0.6 * ageK * ageK);
+      tilt += tr.spin * ageK;
+    }
+    tr.g.position.set(x, y, z);
+    tr.g.quaternion.setFromAxisAngle(ax.set(tr.dz, 0, -tr.dx), tilt);
+  }
+
+  // birds flee at 130
+  for (const b of birds) {
+    const age = t - b.t0;
+    b.g.visible = age > 0 && age < 6;
+    if (!b.g.visible) continue;
+    b.g.position.copy(b.p0).addScaledVector(b.v, age); b.g.position.y += 0.6 * age * age;
+    b.g.rotation.set(0, Math.atan2(b.v.x, b.v.z), 0);
+    const f = 0.35 + 0.6 * Math.sin(age * 28 + b.ph);
+    b.wl.rotation.z = -f; b.wr.rotation.z = f;
+  }
+
+  // buildings fly on Krakatoa
+  for (const b of buildings) {
+    const age = t - (T_KRAK + b.dist / 50);
+    if (age > 0) {
+      b.g.position.set(b.x + b.dx * b.vh * age, b.vy * age - 0.5 * 12 * age * age, b.z + b.dz * b.vh * age);
+      qY.setFromAxisAngle(UP, Math.atan2(-b.x, -b.z) + b.spin * age);
+      qT.setFromAxisAngle(ax.set(b.dz, 0, -b.dx), 0.6 * age);
+      b.g.quaternion.multiplyQuaternions(qT, qY);
+    } else {
+      b.g.position.set(b.x, 0, b.z);
+      b.g.quaternion.setFromAxisAngle(UP, Math.atan2(-b.x, -b.z));
+    }
+  }
+  holes.visible = t < T_KRAK + 0.3;
+
+  // windows shatter at 170 dB
+  winData.forEach((wd, i) => {
+    const age = t - wd.hit;
+    if (age <= 0) { m4.compose(wd.pos, wd.quat, ONE); glass.setMatrixAt(i, m4); return; }
+    tmpP.copy(wd.pos).addScaledVector(wd.v, age); tmpP.y -= 0.5 * GRAV * age * age;
+    if (tmpP.y < 0) { m4.compose(tmpP, wd.quat, ZERO_S); glass.setMatrixAt(i, m4); return; }
+    tmpQ.setFromAxisAngle(wd.axis, wd.spin * age).multiply(wd.quat);
+    const s = Math.max(0.15, 1 - age * 0.5);
+    m4.compose(tmpP, tmpQ, new THREE.Vector3(s, s, 1)); glass.setMatrixAt(i, m4);
+  });
+  glass.instanceMatrix.needsUpdate = true;
+
+  // clouds
+  for (const c of clouds) {
+    let x = c.x + t * 0.4, z = c.z;
+    const age = t - T_SHOCK - 0.6;
+    if (age > 0) { x += c.side * age * age * 6; z -= age * 4; }
+    c.g.position.set(x, c.y, z);
+  }
+
+  // sound-wave rings (only while he's actually shouting)
+  rings.forEach(r => r.visible = false);
+  if (t > T_VOICE) {
+    const kNow = Math.floor((t - T_VOICE) / PERIOD);
+    for (let j = 0; j < 8; j++) {
+      const k = kNow - j; if (k < 0) break;
+      const e = T_VOICE + k * PERIOD; if (e >= T_SHOCK || shoutEnv(e) < 0.25) continue;
+      const age = t - e; if (age > LIFE) continue;
+      const edb = dbRaw(e), eL = loud(edb);
+      const r = rings[k % RING_N];
+      r.visible = true;
+      const s = 0.18 + age * (0.9 + eL * 4.5);
+      r.scale.set(s, s, s * 0.6);
+      r.position.set(MOUTH.x, MOUTH.y, MOUTH.z + age * (1.5 + eL * 5));
+      r.material.color.set(dbCss(edb));
+      r.material.opacity = (1 - age / LIFE) * (0.35 + 0.55 * eL);
+    }
+  }
+
+  // shockwave + Krakatoa spheres, dust ring
+  const sa = t - T_SHOCK;
+  shockSphere.visible = sa > 0 && sa < 1.6;
+  if (shockSphere.visible) { shockSphere.scale.setScalar(1 + sa * 45); shockSphere.position.copy(MOUTH); shockSphere.material.opacity = 0.45 * (1 - sa / 1.6); }
+  dust.visible = sa > 0 && sa < 2.2;
+  if (dust.visible) { dust.scale.setScalar(1 + sa * 30); dust.material.opacity = 0.7 * (1 - sa / 2.2); }
+  const ka = t - T_KRAK;
+  krakSphere.visible = ka > 0;
+  if (ka > 0) { krakSphere.scale.setScalar(1 + ka * 70); krakSphere.position.set(0, 2, 0); krakSphere.material.opacity = 0.55 * Math.max(0, 1 - ka / 2); }
+
+  // camera
+  const [p, l] = pathAt(CAM, t);
+  const A = shakeAmp(t, db);
+  camera.position.set(
+    p[0] + A * (Math.sin(t * 37.1) * 0.6 + Math.sin(t * 23.3 + 1) * 0.4),
+    p[1] + A * (Math.sin(t * 31.7 + 2) * 0.6 + Math.sin(t * 19.9) * 0.4),
+    p[2]);
+  camera.lookAt(l[0], l[1], l[2]);
+  camera.rotation.z += A * 0.06 * Math.sin(t * 27.3);
+}
+
+function updateSpace(t) {
+  const tg = t - T_GLOBE;
+  earth.rotation.y = tg * 0.05;
+  // quake shake
+  const quake = (t > st(380) ? 0.12 : 0) + (t > st(410) ? 0.12 : 0) + (t > st(340) && t < st(340) + 1 ? 0.2 * (1 - (t - st(340))) : 0);
+  earth.position.set(Math.sin(t * 41) * quake, Math.sin(t * 37 + 1) * quake, 0);
+
+  // shockwave laps the planet
+  const lapping = tg > 0.3 && t < st(380) + 1.2;
+  lapRings.forEach((m, i) => {
+    m.visible = lapping;
+    if (!lapping) return;
+    const ph = Math.max(0, (tg - 0.3) * RING_SPEED - i * 0.35);
+    const lap = Math.floor(ph / Math.PI);
+    let th = ph % Math.PI; if (lap % 2) th = Math.PI - th;
+    const R = R_E * 1.012;
+    m.position.set(0, 0, R * Math.cos(th));
+    m.scale.setScalar(Math.max(0.01, R * Math.sin(th)));
+    m.material.opacity = (i ? 0.35 : 0.9) * (1 - smooth((t - st(380) - 0.2) / 1));
+  });
+
+  // cracks + volcanoes
+  for (const c of cracks) {
+    const k = smooth((t - st(380) - c.delay) / 1.4);
+    c.m.visible = k > 0;
+    c.m.geometry.setDrawRange(0, Math.floor(c.n * k / 6) * 6);
+  }
+  for (const v of volcanoes) {
+    const age = t - st(380) - v.t0;
+    v.s.visible = age > 0;
+    if (age > 0) v.s.scale.setScalar((1.2 + 0.35 * Math.sin(t * 9 + v.ph)) * smooth(age / 0.3) * (1 + Math.min(age, 3) * 0.25));
+  }
+
+  // atmosphere gets blasted away
+  const aa = t - st(410) - 0.4;
+  atmo.scale.setScalar(1 + Math.max(0, aa) * 0.35);
+  atmo.material.opacity = 0.22 * (1 - smooth(aa / 2.5));
+  atmoParticles.visible = aa > 0;
+  if (aa > 0) {
+    for (let i = 0; i < AP_N; i++) {
+      const r = R_E * 1.06 + apSpd[i] * aa;
+      apPos[i * 3] = apDir[i].x * r; apPos[i * 3 + 1] = apDir[i].y * r; apPos[i * 3 + 2] = apDir[i].z * r;
+    }
+    apGeo.attributes.position.needsUpdate = true;
+    apMat.opacity = 0.9 * (1 - smooth((aa - 2) / 2));
+  }
+
+  // silent ending
+  const silent = t >= T_SPACE;
+  earth.visible = true;
+  rockSet.visible = silent;
+  if (silent) {
+    const env = shoutEnv(t);
+    rockSet.position.set(ROCK.x, ROCK.y + Math.sin(t * 1.3) * 0.15, ROCK.z);
+    rockSet.rotation.set(Math.sin(t * 0.7) * 0.05, 0, Math.sin(t * 0.9) * 0.05);
+    hero2.mouth.scale.set(1 + 1.4 * env, 0.25 + 2.6 * env, 0.45);
+    hero2.shL.rotation.z = -1.2; hero2.shR.rotation.z = 1.2;
+    hero2.shL.rotation.x = hero2.shR.rotation.x = -0.3;
+    hero2.g.rotation.x = 0.12 * env;
+    const k = smooth((t - T_SPACE) / (T_FLASH - T_SPACE));
+    spaceCam.position.set(ROCK.x + lerp(3.6, 2.8, k), ROCK.y + lerp(2.4, 1.9, k), ROCK.z + lerp(6.4, 4.8, k));
+    spaceCam.lookAt(ROCK.x, ROCK.y + 0.9, ROCK.z);
+  } else {
+    const [p, l] = pathAt(SPACE_CAM, t);
+    spaceCam.position.set(p[0], p[1], p[2]);
+    spaceCam.lookAt(l[0], l[1], l[2]);
+  }
+}
+
+/* =====================  2D overlay  ===================== */
+const F = "system-ui,-apple-system,'Segoe UI',Roboto,Ubuntu,'Noto Sans','DejaVu Sans',sans-serif";
+function txt(s, x, y, size, { weight = 800, color = '#fff', stroke = true, align = 'center', alpha = 1, maxW = 980 } = {}) {
+  ctx.save();
+  ctx.globalAlpha = clamp(alpha);
+  ctx.font = `${weight} ${size}px ${F}`;
+  const w = ctx.measureText(s).width;
+  if (w > maxW) { size = size * maxW / w; ctx.font = `${weight} ${size}px ${F}`; }
+  ctx.textAlign = align; ctx.textBaseline = 'middle'; ctx.lineJoin = 'round';
+  if (stroke) { ctx.lineWidth = size * 0.17; ctx.strokeStyle = 'rgba(0,0,0,0.85)'; ctx.strokeText(s, x, y); }
+  ctx.fillStyle = color; ctx.fillText(s, x, y);
+  ctx.restore();
+}
+const proj = new THREE.Vector3();
+function toScreen(v, cam) {
+  proj.copy(v).project(cam);
+  return proj.z > 1 ? null : [(proj.x + 1) / 2 * W, (1 - proj.y) / 2 * H];
+}
+function bubble(text, x, y, alpha, pop) {
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.font = `800 40px ${F}`;
+  const w = ctx.measureText(text).width + 44, h = 70;
+  let bx = clamp(x - w / 2, 24, W - 24 - w), by = y - h - 34;
+  ctx.translate(x, y); ctx.scale(pop, pop); ctx.translate(-x, -y);
+  ctx.fillStyle = '#fff'; ctx.strokeStyle = '#111'; ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.roundRect(bx, by, w, h, 22); ctx.fill(); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(clamp(x, bx + 30, bx + w - 30) - 14, by + h - 2); ctx.lineTo(x, y - 6); ctx.lineTo(clamp(x, bx + 30, bx + w - 30) + 14, by + h - 2);
+  ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.fillRect(clamp(x, bx + 30, bx + w - 30) - 12, by + h - 8, 24, 8);
+  ctx.fillStyle = '#111'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(text, bx + w / 2, by + h / 2 + 1);
+  ctx.restore();
+}
+
+const MX = 56, MY = 420, MW = 46, MH = 720, M_MIN = 60, M_MAX = 200;
+const frags = (() => {
+  const r = rng(5); const f = [];
+  for (let i = 0; i < 10; i++) f.push({ y0: MY + i * MH / 10, vx: (r() - 0.2) * 900, vy: -(300 + r() * 800), rot: (r() - 0.5) * 14 });
+  return f;
+})();
+const headPos = new THREE.Vector3();
+
+function drawHUD(t) {
+  ctx.drawImage(renderer.domElement, 0, 0, W, H);
+
+  if (t >= T_FLASH) {
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H);
+    const a1 = smooth((t - T_MORAL) / 0.35), a2 = smooth((t - T_MORAL - 0.45) / 0.35);
+    txt('Moral of the story:', W / 2, 880 - (1 - a1) * 20, 64, { weight: 600, color: '#111', stroke: false, alpha: a1 });
+    txt('use your inside voice.', W / 2, 990 - (1 - a2) * 20, 86, { weight: 900, color: '#111', stroke: false, alpha: a2 });
+    return;
+  }
+
+  const space = inSpace(t);
+  const dbS = dbSmooth(t);
+  const L = loud(Math.min(dbS, 200));
+
+  if (!space && L > 0.3) {
+    const g = ctx.createRadialGradient(W / 2, H / 2, H * 0.25, W / 2, H / 2, H * 0.75);
+    g.addColorStop(0, 'rgba(120,0,0,0)'); g.addColorStop(1, `rgba(120,0,0,${(L - 0.3) * 0.7})`);
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  }
+
+  // speech bubbles from the crowd
+  if (!space && t < T_SHOCK) {
+    for (const b of BUBBLES) {
+      const age = t - b.t; if (age < 0 || age > b.dur) continue;
+      b.who.head.getWorldPosition(headPos); headPos.y += 0.45;
+      const s = toScreen(headPos, camera); if (!s) continue;
+      bubble(b.text, s[0], s[1], 1 - smooth((age - b.dur + 0.25) / 0.25), 1 + 0.25 * Math.max(0, 1 - age / 0.12));
+    }
+  }
+
+  // "him" marker on the globe
+  if (space && t < T_SPACE && t > T_GLOBE + 0.6) {
+    headPos.copy(SRC).multiplyScalar(R_E * 1.01); earth.localToWorld(headPos);
+    const s = toScreen(headPos, spaceCam);
+    if (s) {
+      const a = smooth((t - T_GLOBE - 0.6) / 0.3);
+      ctx.save(); ctx.globalAlpha = a; ctx.strokeStyle = '#ffd23f'; ctx.lineWidth = 6;
+      ctx.beginPath(); ctx.arc(s[0], s[1], 16, 0, Math.PI * 2); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(s[0] + 14, s[1] - 14); ctx.lineTo(s[0] + 110, s[1] - 110); ctx.stroke();
+      ctx.restore();
+      txt('him', s[0] + 150, s[1] - 135, 52, { weight: 900, color: '#ffd23f', alpha: a });
+    }
+  }
+
+  // title
+  txt('What if your voice got', W / 2, 190, 66, { weight: 800 });
+  txt('2× louder every minute?', W / 2, 268, 66, { weight: 800 });
+  if (t < 2.8) txt('(+10 dB ≈ twice as loud to your brain)', W / 2, 335, 32, { weight: 500, color: '#eee', alpha: 1 - smooth((t - 2.3) / 0.5) });
+
+  // dB meter
+  if (t < T_SHOCK) {
+    ctx.save();
+    ctx.fillStyle = 'rgba(0,0,0,0.45)'; ctx.fillRect(MX, MY, MW, MH);
+    const k = clamp((dbS - M_MIN) / (M_MAX - M_MIN));
+    ctx.fillStyle = dbCss(dbS); ctx.fillRect(MX, MY + MH * (1 - k), MW, MH * k);
+    ctx.lineWidth = 5; ctx.strokeStyle = '#fff'; ctx.strokeRect(MX, MY, MW, MH);
+    ctx.restore();
+    txt('dB', MX + MW / 2, MY - 34, 34, { weight: 800 });
+    for (const d of [60, 100, 140, 180]) {
+      const y = MY + MH * (1 - (d - M_MIN) / (M_MAX - M_MIN));
+      txt(String(d), MX + MW + 14, y, 26, { weight: 600, align: 'left', color: '#ddd' });
+    }
+  } else if (!space) {
+    const a = t - T_SHOCK;
+    for (const f of frags) {
+      const x = MX + MW / 2 + f.vx * a, y = f.y0 + MH / 20 + f.vy * a + 0.5 * 2600 * a * a;
+      if (y > H + 100) continue;
+      ctx.save(); ctx.translate(x, y); ctx.rotate(f.rot * a);
+      ctx.fillStyle = 'rgba(255,59,59,0.95)'; ctx.fillRect(-MW / 2, -MH / 20, MW, MH / 10);
+      ctx.lineWidth = 4; ctx.strokeStyle = '#fff'; ctx.strokeRect(-MW / 2, -MH / 20, MW, MH / 10);
+      ctx.restore();
+    }
+  }
+
+  // "BOMBOCLAT!" pop-up
+  const sh = shoutAt(t);
+  if (sh && (sh.db >= 310 || sh.silent || t < T_SHOCK + 0.3)) {
+    const age = t - sh.t, len = shoutLen(sh), sL = loud(Math.min(sh.db, 200));
+    const pop = 1 + 0.35 * Math.max(0, 1 - age / 0.12);
+    const fade = 1 - smooth((age - (len - 0.25)) / 0.25);
+    if (sh.silent) {
+      txt('(bombaclat)', W / 2, 520, 48 * pop, { weight: 600, color: '#9aa0a6', alpha: fade });
+    } else {
+      const size = (sh.db >= 310 ? 190 : 72 + sL * 80) * pop;
+      const jit = sh.db >= 310 ? 14 : sL * 10;
+      ctx.save();
+      ctx.translate(W / 2 + Math.sin(t * 61) * jit, 500 + Math.sin(t * 53) * jit);
+      ctx.rotate((SHOUTS.indexOf(sh) % 2 ? 1 : -1) * 0.06);
+      txt(SHOUT_TEXT, 0, 0, size, { weight: 900, color: sh.db >= 200 ? '#ff3b3b' : dbCss(sh.db), alpha: fade, maxW: 940 * pop });
+      ctx.restore();
+    }
+  }
+
+  // captions
+  const s = STAGES[stageIndex(t)];
+  const a = smooth((t - s.start) / 0.18), off = (1 - a) * 22;
+  txt(`Minute ${s.m}`, W / 2, 1190 + off, 56, { weight: 700, color: '#eee', alpha: a });
+  txt(`${s.db} dB`, W / 2, 1300 + off, 150, { weight: 900, color: s.db > 200 ? '#ff3b3b' : dbCss(s.db), alpha: a });
+  s.label.split('\n').forEach((line, i) => txt(line, W / 2, 1412 + i * 64 + off, 52, { weight: 700, alpha: a }));
+
+  // flashes / transitions
+  if (!space && t > T_SHOCK) { ctx.fillStyle = `rgba(255,255,255,${0.8 * Math.exp(-(t - T_SHOCK) * 6)})`; ctx.fillRect(0, 0, W, H); }
+  if (!space && t > T_KRAK) {
+    const fa = Math.max(0.85 * Math.exp(-(t - T_KRAK) * 5), smooth((t - (T_CITY_END - 0.5)) / 0.5));
+    ctx.fillStyle = `rgba(255,255,255,${fa})`; ctx.fillRect(0, 0, W, H);
+  }
+  if (space && t < T_GLOBE + 0.8) { ctx.fillStyle = `rgba(255,255,255,${1 - smooth((t - T_GLOBE) / 0.8)})`; ctx.fillRect(0, 0, W, H); }
+  if (space && t >= T_SPACE && t < T_SPACE + 0.5) { ctx.fillStyle = `rgba(0,0,0,${1 - smooth((t - T_SPACE) / 0.5)})`; ctx.fillRect(0, 0, W, H); }
+}
+
+/* =====================  audio (synth + the clip)  ===================== */
+function noiseBuf(ac, sec, brown) {
+  const n = Math.floor(ac.sampleRate * sec), b = ac.createBuffer(1, n, ac.sampleRate), d = b.getChannelData(0);
+  const r = rng(brown ? 3 : 4); let last = 0;
+  for (let i = 0; i < n; i++) { const w = r() * 2 - 1; if (brown) { last = (last + 0.02 * w) / 1.02; d[i] = last * 3.5; } else d[i] = w; }
+  return b;
+}
+// odd length so silence maps to exactly 0 (no DC offset)
+function curve(k) { const n = 2049, c = new Float32Array(n); for (let i = 0; i < n; i++) { const x = i * 2 / (n - 1) - 1; c[i] = (1 + k) * x / (1 + k * Math.abs(x)); } return c; }
+
+function buildAudio(ac, T0, dests, buf = SHOUT_BUF) {
+  const at = s => T0 + Math.max(0, s);
+  const r = rng(2024);
+
+  const comp = ac.createDynamicsCompressor();
+  comp.threshold.value = -14; comp.knee.value = 8; comp.ratio.value = 10; comp.attack.value = 0.002; comp.release.value = 0.25;
+  const master = ac.createGain(); master.gain.value = 0.85;
+  comp.connect(master); dests.forEach(d => master.connect(d));
+  const white = noiseBuf(ac, 3, false), brown = noiseBuf(ac, 4, true);
+  const src = (b, loop) => { const s = ac.createBufferSource(); s.buffer = b; s.loop = !!loop; return s; };
+  const biq = (type, f, q = 1) => { const b = ac.createBiquadFilter(); b.type = type; b.frequency.value = f; b.Q.value = q; return b; };
+  const gain = v => { const g = ac.createGain(); g.gain.value = v; return g; };
+  const env = (g, time, peak, atk, rel) => {
+    g.gain.setValueAtTime(0.0001, time); g.gain.exponentialRampToValueAtTime(peak, time + atk);
+    g.gain.exponentialRampToValueAtTime(0.0001, time + atk + rel);
+  };
+  const noiseShot = (time, dur, type, f, q, peak) => {
+    const n = src(white, true), fl = biq(type, f, q), g = gain(0.0001);
+    env(g, time, peak, Math.min(0.01, dur / 4), dur);
+    n.connect(fl); fl.connect(g); g.connect(comp); n.start(time, (time * 7.3) % 2); n.stop(time + dur + 0.1);
+    return fl;
+  };
+  const tone = (time, f, dur, peak, type = 'square') => {
+    const o = ac.createOscillator(), lp = biq('lowpass', 2200), g = gain(0.0001);
+    o.type = type; o.frequency.value = f; env(g, time, peak, 0.01, dur);
+    o.connect(lp); lp.connect(g); g.connect(comp); o.start(time); o.stop(time + dur + 0.05);
+  };
+
+  /* --- the shouts --- */
+  const voiceBus = gain(1);
+  const echo = ac.createDelay(1), echoFb = gain(0.35), echoWet = gain(0);
+  echo.delayTime.value = 0.17;
+  voiceBus.connect(comp); voiceBus.connect(echo); echo.connect(echoFb); echoFb.connect(echo); echo.connect(echoWet); echoWet.connect(comp);
+  SHOUTS.forEach((sh, i) => {
+    if (!buf || sh.silent) return;
+    const time = at(sh.t), L = loud(Math.min(sh.db, 200)), big = sh.db >= 200;
+    const s = src(buf); s.playbackRate.value = sh.rate;
+    const shelf = biq('lowshelf', 160); shelf.gain.value = L * 10 + (sh.db >= 310 ? 8 : 0);
+    const dist = sh.db >= 310 ? 1 : clamp((sh.db - 100) / 90);
+    const clean = gain(1 - dist * 0.75), dirty = gain(dist * (big ? 1.2 : 0.9)), sh2 = ac.createWaveShaper();
+    sh2.curve = curve(big ? 120 : 40); sh2.oversample = '2x';
+    const g = gain(Math.min(big ? 2.2 : 1.3, 0.2 * Math.pow(1.28, i)));
+    s.connect(shelf); shelf.connect(clean); shelf.connect(sh2); sh2.connect(dirty);
+    clean.connect(g); dirty.connect(g); g.connect(voiceBus);
+    s.start(time);
+    echoWet.gain.setTargetAtTime(sh.db >= 310 ? 0.55 : clamp((sh.db - 130) / 60) * 0.5, time, 0.05);
+  });
+
+  /* --- rumble that builds up --- */
+  const rb = src(brown, true), rlp = biq('lowpass', 140), rg = gain(0);
+  rb.connect(rlp); rlp.connect(rg); rg.connect(comp);
+  const thump = (time, amt) => {
+    const o = ac.createOscillator(), g = gain(0.0001);
+    o.frequency.setValueAtTime(95, time); o.frequency.exponentialRampToValueAtTime(32, time + 0.3);
+    env(g, time, amt, 0.01, 0.44);
+    o.connect(g); g.connect(comp); o.start(time); o.stop(time + 0.5);
+  };
+  STAGES.forEach(s => {
+    if (s.db > 190 || s.silent) return;
+    const time = at(Math.max(s.start, T_VOICE));
+    rg.gain.setTargetAtTime(clamp((s.db - 100) / 90) * 0.9, time, 0.2);
+    if (s.db >= 110) thump(time, 0.3 + loud(s.db) * 0.7);
+  });
+
+  /* --- street sounds --- */
+  // brakes + double honk at 120
+  noiseShot(at(T_BRAKE), 0.5, 'bandpass', 3200, 6, 0.08);
+  tone(at(T_BRAKE + 0.15), 349, 0.22, 0.12); tone(at(T_BRAKE + 0.15), 440, 0.22, 0.1);
+  tone(at(T_BRAKE + 0.5), 349, 0.4, 0.12); tone(at(T_BRAKE + 0.5), 440, 0.4, 0.1);
+  // birds flapping away at 130
+  for (let i = 0; i < 16; i++) noiseShot(at(T_BIRDS + r() * 0.8), 0.05, 'bandpass', 1800 + r() * 1500, 2, 0.1);
+  // car alarms at 140
+  {
+    const o = ac.createOscillator(), lp = biq('lowpass', 2500), g = gain(0);
+    o.type = 'square';
+    let k = 0; for (let tt = T_ALARM; tt < T_SHOCK + 0.6; tt += 0.2, k++) o.frequency.setValueAtTime(k % 2 ? 1250 : 850, at(tt));
+    g.gain.setValueAtTime(0, at(0)); g.gain.setValueAtTime(0.06, at(T_ALARM)); g.gain.setValueAtTime(0, at(T_SHOCK + 0.6));
+    o.connect(lp); lp.connect(g); g.connect(comp); o.start(at(0)); o.stop(at(T_SHOCK + 0.7));
+  }
+  // glass shatter at 170
+  {
+    const time = at(T_GLASS);
+    noiseShot(time, 0.7, 'highpass', 2800, 1, 0.8);
+    for (let i = 0; i < 34; i++) tone(time + r() * 0.9, 2500 + r() * 5000, 0.08 + r() * 0.3, 0.07, 'sine');
+  }
+
+  /* --- booms --- */
+  const boom = (time, size) => {
+    const n = src(white, true), lp = biq('lowpass', 4000), sh = ac.createWaveShaper(), g = gain(0.0001);
+    sh.curve = curve(45);
+    lp.frequency.setValueAtTime(4000, time); lp.frequency.exponentialRampToValueAtTime(60, time + 1.2 * size);
+    env(g, time, 2.5 * size, 0.01, 2.8 * size);
+    n.connect(lp); lp.connect(sh); sh.connect(g); g.connect(comp); n.start(time); n.stop(time + 3 * size + 0.1);
+    const o = ac.createOscillator(), og = gain(0.0001);
+    o.frequency.setValueAtTime(120, time); o.frequency.exponentialRampToValueAtTime(24, time + 1.5 * size);
+    env(og, time, 2 * size, 0.01, 2.5 * size);
+    o.connect(og); og.connect(comp); o.start(time); o.stop(time + 2.6 * size);
+  };
+  boom(at(T_SHOCK), 1);
+  echoWet.gain.setTargetAtTime(0, at(T_SHOCK + 0.6), 0.2);
+  rg.gain.setTargetAtTime(1.2, at(T_SHOCK), 0.3);
+  const wn = src(white, true), wbp = biq('bandpass', 500, 0.8), wg = gain(0);
+  wn.connect(wbp); wbp.connect(wg); wg.connect(comp);
+  wg.gain.setTargetAtTime(0.6, at(T_SHOCK + 0.3), 0.3);
+  wbp.frequency.setTargetAtTime(900, at(T_SHOCK + 0.3), 1);
+  boom(at(T_KRAK), 1.7);
+  thump(at(T_KRAK), 1);
+  rg.gain.setTargetAtTime(1.8, at(T_KRAK), 0.2);
+
+  if (!SHORT) {
+    /* --- extended: planet-scale --- */
+    // laps of the shockwave: a whoosh each time it passes the far side
+    for (let k = 0; ; k++) {
+      const tt = T_GLOBE + 0.3 + k * Math.PI / RING_SPEED;
+      if (tt > st(380) + 0.5) break;
+      const fl = noiseShot(at(tt), 1.3, 'bandpass', 300, 1.2, 0.35);
+      fl.frequency.setValueAtTime(300, at(tt)); fl.frequency.exponentialRampToValueAtTime(2600, at(tt + 0.6));
+      fl.frequency.exponentialRampToValueAtTime(300, at(tt + 1.25));
+    }
+    for (const db of [340, 380, 410]) boom(at(tsh(db) + 0.6), 1.2);
+    rg.gain.setTargetAtTime(0.9, at(T_GLOBE), 0.5);
+    wg.gain.setTargetAtTime(0.25, at(T_GLOBE), 0.5);
+    // earthquake: low wobbling rumble + crackles + volcano thumps
+    const qn = src(brown, true), qlp = biq('lowpass', 90), qg = gain(0), qlfo = ac.createOscillator(), qlg = gain(0);
+    qlfo.frequency.value = 6.5; qlfo.connect(qlg); qlg.connect(qg.gain);
+    qn.connect(qlp); qlp.connect(qg); qg.connect(comp);
+    qg.gain.setTargetAtTime(0.7, at(st(380)), 0.3); qlg.gain.setTargetAtTime(0.5, at(st(380)), 0.3);
+    qg.gain.setTargetAtTime(0.3, at(st(410)), 0.5); qlg.gain.setTargetAtTime(0.2, at(st(410)), 0.5);
+    qn.start(at(0)); qlfo.start(at(0)); qn.stop(at(T_SPACE)); qlfo.stop(at(T_SPACE));
+    for (let i = 0; i < 60; i++) noiseShot(at(st(380) + r() * (st(410) - st(380) + 1.5)), 0.015 + r() * 0.03, 'highpass', 1500, 0.7, 0.12 + r() * 0.15);
+    for (const v of volcanoes) thump(at(st(380) + v.t0), 0.7);
+    // atmosphere ripping off: rising roar, then air gets thinner and thinner
+    const an = src(white, true), alp = biq('lowpass', 400), ag = gain(0.0001);
+    an.connect(alp); alp.connect(ag); ag.connect(comp);
+    const ta = at(st(410) + 0.4);
+    alp.frequency.setValueAtTime(400, ta); alp.frequency.exponentialRampToValueAtTime(6000, ta + 2.2);
+    alp.frequency.exponentialRampToValueAtTime(150, at(T_SPACE - 0.05));
+    ag.gain.setValueAtTime(0.0001, ta); ag.gain.exponentialRampToValueAtTime(0.9, ta + 1.8);
+    ag.gain.exponentialRampToValueAtTime(0.02, at(T_SPACE - 0.05));
+    an.start(at(0)); an.stop(at(T_SPACE));
+    // ...and then nothing. not even the bombaclat.
+    master.gain.setValueAtTime(0.85, at(T_SPACE - 0.01));
+    master.gain.setValueAtTime(0, at(T_SPACE));
+    rb.start(at(0)); rb.stop(at(T_SPACE)); wn.start(at(0)); wn.stop(at(T_SPACE));
+  } else {
+    master.gain.setValueAtTime(0.85, at(T_FLASH - 0.01));
+    master.gain.setValueAtTime(0, at(T_FLASH));
+    rb.start(at(0)); rb.stop(at(T_FLASH)); wn.start(at(0)); wn.stop(at(T_FLASH));
+  }
+
+  // a tiny ding for the moral
+  master.gain.setValueAtTime(0.85, at(T_MORAL + 0.3));
+  for (const f of [880, 1320]) tone(at(T_MORAL + 0.35), f, 1.8, 0.25, 'sine');
+}
+
+/* =====================  playback / recording  ===================== */
+const statusEl = document.getElementById('status');
+const playBtn = document.getElementById('play'), recBtn = document.getElementById('rec');
+const FIXED_T = params.has('t') ? parseFloat(params.get('t')) : null;
+if (params.has('clean')) document.body.classList.add('clean');
+if (SHORT) document.title += ' (short)';
+
+let ac = null, T0 = 0, mode = null, rec = null, chunks = [], mime = '';
+
+async function start(record) {
+  if (mode) return;
+  playBtn.disabled = recBtn.disabled = true;
+  await shoutReady;
+  ac = new AudioContext({ sampleRate: 48000 });
+  await ac.resume();
+  const dests = [ac.destination];
+  let streamDest = null;
+  if (record) { streamDest = ac.createMediaStreamDestination(); dests.push(streamDest); }
+  T0 = ac.currentTime + 0.4;
+  buildAudio(ac, T0, dests);
+  if (record) {
+    const vs = out.captureStream(30);
+    const stream = new MediaStream([...vs.getVideoTracks(), ...streamDest.stream.getAudioTracks()]);
+    mime = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm', 'video/mp4']
+      .find(m => window.MediaRecorder && MediaRecorder.isTypeSupported(m)) || '';
+    rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 16e6, audioBitsPerSecond: 192000 });
+    chunks = [];
+    rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+    rec.onstop = () => {
+      const ext = mime.includes('mp4') ? 'mp4' : 'webm';
+      const name = `louder_voice_3d${SHORT ? '_short' : ''}.${ext}`;
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob(chunks, { type: mime }));
+      a.download = name; a.click();
+      statusEl.textContent = `saved ${name}`;
+    };
+    rec.start(250);
+  }
+  mode = record ? 'rec' : 'play';
+}
+function finish() {
+  if (rec && rec.state !== 'inactive') rec.stop();
+  rec = null; mode = null;
+  ac.close(); ac = null;
+  playBtn.disabled = recBtn.disabled = false;
+}
+playBtn.onclick = () => start(false);
+recBtn.onclick = () => start(true);
+
+function frame(t) {
+  if (inSpace(t)) { updateSpace(t); renderer.render(space, spaceCam); }
+  else { updateCity(t); renderer.render(scene, camera); }
+  drawHUD(t);
+}
+function loop() {
+  requestAnimationFrame(loop);
+  let t = FIXED_T ?? (mode && ac ? ac.currentTime - T0 : 0);
+  t = Math.max(0, t);
+  frame(t);
+  if (mode) {
+    statusEl.textContent = `${mode === 'rec' ? '● REC' : '▶'} ${t.toFixed(1)} / ${DUR.toFixed(1)}s`;
+    if (t > DUR + 0.2) finish();
+  }
+}
+loop();
+
+window.__louder = { buildAudio, DUR, frame, shoutReady, STAGES };
+</script>
+</body>
+</html>

@@ -1,0 +1,545 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Black Hole</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;color:#fff;font-family:system-ui,sans-serif;overflow:hidden}
+  body{display:flex;align-items:center;justify-content:center}
+  #out{height:100vh;aspect-ratio:9/16;max-width:100vw;display:block;background:#111}
+  #ui{position:fixed;top:12px;left:12px;display:flex;gap:8px;z-index:2}
+  button{font:600 14px system-ui,sans-serif;padding:9px 14px;border-radius:8px;border:0;cursor:pointer;background:#eee;color:#111}
+  button#rec{background:#e5383b;color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  #status{position:fixed;bottom:12px;left:12px;font:13px ui-monospace,monospace;opacity:.85;z-index:2}
+  body.clean #ui,body.clean #status{display:none}
+</style>
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}
+</script>
+</head>
+<body>
+<div id="ui">
+  <button id="play">▶ Preview</button>
+  <button id="rec">● Record video</button>
+</div>
+<canvas id="out" width="1080" height="1920"></canvas>
+<div id="status">ready</div>
+
+<script type="module">
+import * as THREE from 'three';
+
+/* ============================================================
+   What if you fell into a black hole?
+   ?t=12.5  -> still frame at that time     ?clean -> hide buttons
+   ============================================================ */
+const params = new URLSearchParams(location.search);
+const W = 1080, H = 1920;
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+const smooth = x => { x = clamp(x); return x * x * (3 - 2 * x); };
+const lerp = (a, b, t) => a + (b - a) * t;
+function rng(seed) {
+  return () => {
+    seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+    let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+
+/* =====================  timeline  ===================== */
+// 10 solar masses: horizon at 29.5 km, free-fall speed = c * sqrt(rs / r)
+const RS_KM = 29.5;
+const pctC = r => Math.round(100 * Math.sqrt(RS_KM / r));
+// key, top, big, caption, seconds, distance km (for the bar), camera distance (scene units), shout word, shout rate
+const DEFS = [
+  ['ship', 'You + a spaceship + curiosity', '1 light-year away', "Let's go look at a black hole.", 4.4, 9.46e12, 400, 'BOMBOCLAT!', 1],
+  ['far', 'A black hole 10× the Sun', '1 light-year away', 'From far away it looks\nlike... nothing?', 4.4, 9.46e12, 260, 'BOMBOCLAT!', 1],
+  ['lens', 'Getting closer', '150 million km', 'Its gravity bends light\ninto a glowing ring.', 4.8, 1.5e8, 60, 'BOMBOCLAT!', 1],
+  ['disk', `Speed: ${pctC(1e5)}% of light`, '100,000 km', "It's eating a star.\nThe disk is millions of °C.", 4.8, 1e5, 26, 'BOMBOCLAT!', 1],
+  ['pull', `Speed: ${pctC(1e4)}% of light`, '10,000 km', 'Your feet feel more pull\nthan your head.', 4.6, 1e4, 17, 'BOMBOCLAT!', 0.95],
+  ['spag', `Speed: ${pctC(3800)}% of light`, '3,800 km', 'Spaghettification begins.\n(real science word)', 5.0, 3800, 12.5, 'BOOMBOOCLAAT!', 0.8],
+  ['noodle', `Speed: ${pctC(1000)}% of light`, '1,000 km', "You're officially a noodle.", 4.6, 1000, 9, 'BOOOOMBOOOOCLAAAAT!', 0.62],
+  ['atoms', `Speed: ${pctC(100)}% of light`, '100 km', 'Thinner... and thinner...\nnow you are just atoms.', 4.6, 100, 6.5, 'B O O O O M . . .', 0.48],
+  ['horizon', 'Speed: light speed', '29.5 km', 'The event horizon.\nNothing escapes. Not even light.', 5.0, 29.5, 4.2, 'B  O  O  O  M  B  O', 0.4],
+  ['friend', 'What your friend sees', 'Frozen.', 'You slow down, turn red,\nand freeze at the edge. Forever.', 5.4, 29.5, 40, 'B . . . O . . . M . . .', 0.22],
+  ['inside', 'What YOU see', 'No way out', "The center isn't a place anymore.\nIt's your future.", 5.0, null, 0, null, 0],
+  ['fact', 'Fun fact', '4 million suns', 'A supermassive one (like Sagittarius A*)?\nYou cross the edge without feeling it.', 5.4, null, 7, 'BOMBOCLAT!', 1.05],
+];
+const STAGES = [];
+{ let s = 0; for (const [key, top, big, label, d, dist, camD, word, rate] of DEFS) { STAGES.push({ key, top, big, label, start: s, dur: d, dist, camD, word, rate }); s += d; } }
+const stage = k => STAGES.find(x => x.key === k);
+const st = k => stage(k).start;
+const T_JUMP = st('far') + 1.6;
+const T_DUST = st('atoms') + 2.2;
+const T_FLASH = st('fact') + stage('fact').dur;
+const T_MORAL = T_FLASH + 0.45;
+const DUR = T_MORAL + 4.4;
+function stageIndex(t) { let i = 0; for (let k = 0; k < STAGES.length; k++) if (t >= STAGES[k].start) i = k; return i; }
+const stageAt = t => STAGES[stageIndex(t)];
+function ease(t, field, dt = 1.2) {
+  const i = stageIndex(t), s = STAGES[i];
+  if (i === 0 || STAGES[i - 1][field] == null || s[field] == null) return s[field];
+  return Math.exp(lerp(Math.log(STAGES[i - 1][field]), Math.log(s[field]), smooth((t - s.start) / dt)));
+}
+// how stretched he is (1 = normal)
+function stretchAt(t) {
+  const s = stageAt(t).key, k = smooth((t - stageAt(t).start) / 3);
+  return { ship: 1, far: 1, lens: 1, disk: 1, pull: lerp(1, 1.08, k), spag: lerp(1.08, 1.9, k), noodle: lerp(1.9, 6, k), atoms: lerp(6, 14, k), horizon: 14 }[s] ?? 1;
+}
+
+/* ---------- the shout clip ---------- */
+const SHOUT_B64 = "__SHOUT_B64__";
+let SHOUT_BUF = null, SHOUT_ENV = null, SHOUT_DUR = 1.33;
+const SHOUTS = STAGES.filter(s => s.word).map((s, i) => ({ t: s.start + 0.2, key: s.key, i, rate: s.rate, word: s.word, end: s.start + s.dur }));
+const shoutLen = sh => Math.min(SHOUT_DUR / sh.rate, sh.end - sh.t);
+function shoutAt(t) { for (let i = SHOUTS.length - 1; i >= 0; i--) { const sh = SHOUTS[i]; if (t >= sh.t) return t < sh.t + shoutLen(sh) ? sh : null; } return null; }
+function shoutEnv(t) { const sh = shoutAt(t); if (!sh || !SHOUT_ENV) return 0; return SHOUT_ENV[clamp(Math.floor((t - sh.t) * sh.rate * 100), 0, SHOUT_ENV.length - 1)] || 0; }
+async function loadShout() {
+  const bytes = Uint8Array.from(atob(SHOUT_B64), c => c.charCodeAt(0));
+  const oc = new OfflineAudioContext(1, 1, 48000);
+  SHOUT_BUF = await oc.decodeAudioData(bytes.buffer); SHOUT_DUR = SHOUT_BUF.duration;
+  const d = SHOUT_BUF.getChannelData(0), w = Math.floor(SHOUT_BUF.sampleRate / 100);
+  const env = []; let mx = 0;
+  for (let i = 0; i < d.length; i += w) { let a = 0; for (let j = i; j < Math.min(i + w, d.length); j++) a += d[j] * d[j]; const r = Math.sqrt(a / w); env.push(r); mx = Math.max(mx, r); }
+  SHOUT_ENV = env.map(v => Math.pow(v / mx, 0.6));
+}
+const shoutReady = loadShout();
+
+/* =====================  scene  ===================== */
+const out = document.getElementById('out');
+const ctx = out.getContext('2d');
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true, logarithmicDepthBuffer: true });
+renderer.setPixelRatio(1); renderer.setSize(W, H, false);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x020208);
+const cam = new THREE.PerspectiveCamera(50, W / H, 0.001, 1e6);
+scene.add(new THREE.AmbientLight(0xffffff, 0.45));
+const key = new THREE.DirectionalLight(0xffd2a0, 2.2); key.position.set(-2, 1, 3); scene.add(key);
+const glowLight = new THREE.PointLight(0xffa060, 0, 0, 1.2); scene.add(glowLight);
+
+const matCache = {};
+const M = c => matCache[c] ??= new THREE.MeshStandardMaterial({ color: c, roughness: 0.85, flatShading: true });
+const G = {
+  leg: new THREE.BoxGeometry(0.17, 0.75, 0.2).translate(0, -0.375, 0),
+  arm: new THREE.CapsuleGeometry(0.07, 0.42, 3, 6).translate(0, -0.28, 0),
+  body: new THREE.CapsuleGeometry(0.25, 0.45, 4, 8),
+  head: new THREE.IcosahedronGeometry(0.23, 1),
+  eye: new THREE.SphereGeometry(0.04, 8, 6),
+  mouth: new THREE.SphereGeometry(0.065, 12, 8),
+};
+function makePerson(shirt, pants, skin, own = false) {
+  const mats = [];
+  const mat = c => { if (!own) return M(c); const m = new THREE.MeshStandardMaterial({ color: c, roughness: 0.85, flatShading: true }); m.userData.base = new THREE.Color(c); mats.push(m); return m; };
+  const g = new THREE.Group();
+  const add = (geo, m, x, y, z, parent = g) => { const o = new THREE.Mesh(geo, m); o.position.set(x, y, z); parent.add(o); return o; };
+  const pivot = (x, y) => { const p = new THREE.Group(); p.position.set(x, y, 0); g.add(p); return p; };
+  const hipL = pivot(-0.11, 0.78), hipR = pivot(0.11, 0.78);
+  add(G.leg, mat(pants), 0, 0, 0, hipL); add(G.leg, mat(pants), 0, 0, 0, hipR);
+  add(G.body, mat(shirt), 0, 1.12, 0);
+  const shL = pivot(-0.33, 1.38), shR = pivot(0.33, 1.38);
+  add(G.arm, mat(shirt), 0, 0, 0, shL); add(G.arm, mat(shirt), 0, 0, 0, shR);
+  const head = add(G.head, mat(skin), 0, 1.66, 0);
+  add(G.eye, mat(0x111111), -0.08, 0.05, 0.2, head); add(G.eye, mat(0x111111), 0.08, 0.05, 0.2, head);
+  const mouth = add(G.mouth, mat(0x2a0a0a), 0, -0.08, 0.2, head); mouth.scale.set(1, 0.45, 0.45);
+  return { g, hipL, hipR, shL, shR, head, mouth, mats };
+}
+const glowTex = (() => {
+  const c = document.createElement('canvas'); c.width = c.height = 64;
+  const x = c.getContext('2d'), g = x.createRadialGradient(32, 32, 0, 32, 32, 32);
+  g.addColorStop(0, 'rgba(255,255,255,1)'); g.addColorStop(0.35, 'rgba(255,255,255,0.55)'); g.addColorStop(1, 'rgba(255,255,255,0)');
+  x.fillStyle = g; x.fillRect(0, 0, 64, 64);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+})();
+const glowSprite = (color, size) => { const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTex, color, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true })); s.scale.setScalar(size); return s; };
+
+// stars
+const STARS = (() => {
+  const r = rng(5150), n = 3000, pos = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) { const u = r() * 2 - 1, a = r() * Math.PI * 2, s = Math.sqrt(1 - u * u); pos.set([Math.cos(a) * s * 5e4, u * 5e4, Math.sin(a) * s * 5e4], i * 3); }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  const p = new THREE.Points(g, new THREE.PointsMaterial({ color: 0xffffff, size: 2, sizeAttenuation: false })); scene.add(p); return p;
+})();
+
+/* ---------- the black hole: shadow + accretion disk + lensed halo + photon ring ---------- */
+const bh = new THREE.Group(); scene.add(bh);
+function diskTexture(inner, outer, size = 1024) {
+  const c = document.createElement('canvas'); c.width = c.height = size;
+  const x = c.getContext('2d'), cx = size / 2, R = size / 2;
+  const g = x.createRadialGradient(cx, cx, R * inner, cx, cx, R * outer);
+  g.addColorStop(0, 'rgba(255,255,240,1)'); g.addColorStop(0.12, 'rgba(255,220,140,1)'); g.addColorStop(0.35, 'rgba(255,140,40,0.95)');
+  g.addColorStop(0.7, 'rgba(200,60,20,0.6)'); g.addColorStop(1, 'rgba(120,20,10,0)');
+  x.fillStyle = g; x.beginPath(); x.arc(cx, cx, R * outer, 0, Math.PI * 2); x.arc(cx, cx, R * inner, 0, Math.PI * 2, true); x.fill();
+  const r = rng(9);
+  x.globalCompositeOperation = 'destination-out';
+  for (let i = 0; i < 160; i++) { const rr = R * lerp(inner, outer, r()), a0 = r() * Math.PI * 2; x.strokeStyle = `rgba(0,0,0,${0.15 + r() * 0.35})`; x.lineWidth = 1 + r() * 4; x.beginPath(); x.arc(cx, cx, rr, a0, a0 + 0.4 + r() * 1.6); x.stroke(); }
+  x.globalCompositeOperation = 'lighter';
+  for (let i = 0; i < 90; i++) { const rr = R * lerp(inner, outer * 0.8, r()), a0 = r() * Math.PI * 2; x.strokeStyle = `rgba(255,230,180,${0.1 + r() * 0.25})`; x.lineWidth = 1 + r() * 2; x.beginPath(); x.arc(cx, cx, rr, a0, a0 + 0.3 + r() * 1.2); x.stroke(); }
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+}
+const shadow = new THREE.Mesh(new THREE.SphereGeometry(1, 64, 32), new THREE.MeshBasicMaterial({ color: 0x000000 }));
+bh.add(shadow);
+const diskTex = diskTexture(0.28, 1);
+const disk = new THREE.Mesh(new THREE.PlaneGeometry(9, 9), new THREE.MeshBasicMaterial({ map: diskTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }));
+disk.rotation.x = -Math.PI / 2 + 0.2; bh.add(disk);
+const halo = new THREE.Mesh(new THREE.PlaneGeometry(4.6, 4.6), new THREE.MeshBasicMaterial({ map: diskTexture(0.46, 1), transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
+bh.add(halo);
+const photon = new THREE.Mesh(new THREE.RingGeometry(1.0, 1.07, 128), new THREE.MeshBasicMaterial({ color: 0xffe7b8, transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending, depthWrite: false }));
+bh.add(photon);
+const bhGlow = glowSprite(0xff9a4a, 14); bhGlow.material.opacity = 0.35; bh.add(bhGlow);
+// einstein ring of lensed stars
+const lensStars = (() => {
+  const r = rng(12), n = 500, pos = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) { const a = r() * Math.PI * 2, rr = 3.1 + (r() - 0.5) * 0.6; pos.set([Math.cos(a) * rr, Math.sin(a) * rr, 0], i * 3); }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  const p = new THREE.Points(g, new THREE.PointsMaterial({ color: 0xcfe6ff, size: 2.4, sizeAttenuation: false, transparent: true, opacity: 0, depthWrite: false })); bh.add(p); return p;
+})();
+
+/* ---------- the ship, him, his friend ---------- */
+const ship = new THREE.Group();
+{
+  const hull = new THREE.Mesh(new THREE.CylinderGeometry(0.9, 1.1, 5, 12).rotateZ(Math.PI / 2), M(0xd5dbe3));
+  const nose = new THREE.Mesh(new THREE.ConeGeometry(0.9, 2, 12).rotateZ(-Math.PI / 2).translate(3.5, 0, 0), M(0xe63946));
+  const fin1 = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.1, 2.6).translate(-2.2, 0, 0), M(0xe63946));
+  const fin2 = new THREE.Mesh(new THREE.BoxGeometry(1.4, 2.6, 0.1).translate(-2.2, 0, 0), M(0xe63946));
+  const win = new THREE.Mesh(new THREE.CircleGeometry(0.45, 24), new THREE.MeshBasicMaterial({ color: 0x9fd8ff })); win.position.set(1.4, 0.15, 1.02);
+  const flame = glowSprite(0x7df9ff, 2.2); flame.position.set(-3.2, 0, 0);
+  ship.add(hull, nose, fin1, fin2, win, flame);
+}
+scene.add(ship);
+const friendHead = new THREE.Mesh(G.head, M(0xc68642)); friendHead.scale.setScalar(1.4); friendHead.position.set(1.4, 0.1, 0.8); ship.add(friendHead);
+const hero = makePerson(0xff6b2c, 0x1d3557, 0xf1c27d, true);
+const heroRoot = new THREE.Group(); heroRoot.add(hero.g); hero.g.position.y = -0.95;   // pivot at his middle
+scene.add(heroRoot);
+const helmet = new THREE.Mesh(new THREE.SphereGeometry(0.36, 24, 16), new THREE.MeshStandardMaterial({ color: 0xbfe6ff, transparent: true, opacity: 0.25, roughness: 0.1 }));
+helmet.position.y = 1.66; hero.g.add(helmet);
+// atoms (him, after the noodle phase)
+const DUST_N = 1600;
+const dustGeo = new THREE.BufferGeometry();
+const dustPos = new Float32Array(DUST_N * 3);
+dustGeo.setAttribute('position', new THREE.BufferAttribute(dustPos, 3));
+const dustSeed = []; { const r = rng(44); for (let i = 0; i < DUST_N; i++) dustSeed.push([r(), r(), r()]); }
+const dust = new THREE.Points(dustGeo, new THREE.PointsMaterial({ color: 0xffa25a, size: 2.4, sizeAttenuation: false, transparent: true, opacity: 0.95, blending: THREE.AdditiveBlending, depthWrite: false }));
+scene.add(dust);
+// inside: streaks rushing toward the center
+const STREAK_N = 500;
+const streakGeo = new THREE.BufferGeometry(); streakGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(STREAK_N * 6), 3));
+const streakSeed = []; { const r = rng(91); for (let i = 0; i < STREAK_N; i++) { const u = r() * 2 - 1, a = r() * Math.PI * 2, s = Math.sqrt(1 - u * u); streakSeed.push([Math.cos(a) * s, u, Math.sin(a) * s, r()]); } }
+const streaks = new THREE.LineSegments(streakGeo, new THREE.LineBasicMaterial({ color: 0x9fb8ff, transparent: true, opacity: 0.8, blending: THREE.AdditiveBlending, depthWrite: false }));
+scene.add(streaks);
+const future = glowSprite(0xeaf2ff, 1); scene.add(future);
+
+/* =====================  per-frame  ===================== */
+const tmp = new THREE.Vector3(), tmp2 = new THREE.Vector3();
+const RED = new THREE.Color(0xff2a10);
+function update(t) {
+  const s = stageAt(t), env = shoutEnv(t), inside = s.key === 'inside';
+  const D = inside ? 1 : ease(t, 'camD');
+  const az = 0.35 + t * 0.012;
+  const camDir = tmp.set(Math.sin(az), 0.14, Math.cos(az)).normalize();
+  const side = new THREE.Vector3().crossVectors(camDir, new THREE.Vector3(0, 1, 0)).normalize();
+
+  bh.visible = !inside;
+  disk.rotation.z = t * 0.35; halo.rotation.z = -t * 0.2;
+  const big = s.key === 'fact';
+  bh.scale.setScalar(big ? 1.0 : 1);
+  diskTex.needsUpdate = false;
+  disk.material.opacity = big ? 0.55 : 1;
+  halo.lookAt(cam.position); photon.lookAt(cam.position); lensStars.lookAt(cam.position);
+  lensStars.material.opacity = s.key === 'lens' ? 0.9 * smooth((t - s.start - 0.6) / 0.6) : s.key === 'disk' ? 0.4 : 0;
+  glowLight.intensity = 0;
+
+  // camera
+  let camPos = camDir.clone().multiplyScalar(D), look = new THREE.Vector3(0, -D * 0.16, 0);
+  ship.visible = s.key === 'ship' || s.key === 'far' || s.key === 'friend';
+  const fallStage = ['lens', 'disk', 'pull', 'spag', 'noodle', 'atoms', 'horizon'].includes(s.key);
+  heroRoot.visible = s.key !== 'inside' && t < T_DUST + 0.6;
+  dust.visible = t > T_DUST - 0.2 && (s.key === 'atoms' || s.key === 'horizon');
+  streaks.visible = future.visible = inside;
+
+  // pose / stretch
+  const str = stretchAt(t);
+  const toBH = new THREE.Vector3();
+  if (s.key === 'ship' || s.key === 'far') {
+    const shipPos = camDir.clone().multiplyScalar(D * 0.985);
+    ship.position.copy(shipPos); ship.quaternion.setFromUnitVectors(new THREE.Vector3(1, 0, 0), camDir.clone().negate());
+    camPos = shipPos.clone().add(side.clone().multiplyScalar(-7.5)).add(new THREE.Vector3(0, 2.6, 0)).addScaledVector(camDir, 6.5);
+    look = shipPos.clone().addScaledVector(camDir, -12).add(new THREE.Vector3(0, -2.2, 0));
+    // he stands on the hull, then jumps toward the black hole
+    const jump = smooth((t - T_JUMP) / 2.2);
+    const onHull = shipPos.clone().add(new THREE.Vector3(0, 1.85, 0)).addScaledVector(camDir, -0.6);
+    heroRoot.position.copy(onHull).addScaledVector(camDir, -jump * 26).add(new THREE.Vector3(0, Math.sin(jump * Math.PI) * 2.5, 0));
+    heroRoot.quaternion.setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.atan2(camDir.x, camDir.z) + 0.6);
+    heroRoot.rotation.z += jump * 0.6;
+    heroRoot.scale.setScalar(1);
+    hero.shL.rotation.z = -0.2 - 2.4 * jump; hero.shR.rotation.z = 0.2 + 2.4 * jump;
+  } else if (fallStage) {
+    // falling feet-first toward the hole, between us and it
+    const hp = camDir.clone().multiplyScalar(D * 0.42).addScaledVector(side, D * 0.1).add(new THREE.Vector3(0, -D * 0.12, 0));
+    heroRoot.position.copy(hp);
+    toBH.copy(hp).negate().normalize();
+    heroRoot.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), toBH);
+    const sc = D * 0.065;
+    heroRoot.scale.set(sc / Math.sqrt(str), sc * str, sc / Math.sqrt(str));
+    const flail = Math.sin(t * 6) * 0.3;
+    hero.shL.rotation.z = -1.2 - flail; hero.shR.rotation.z = 1.2 + flail;
+    hero.hipL.rotation.x = Math.sin(t * 5) * 0.3; hero.hipR.rotation.x = -Math.sin(t * 5) * 0.3;
+    // heat: he glows as he gets close
+    const heat = smooth((Math.log10(140) - Math.log10(ease(t, 'dist') || 30)) / 2.5);
+    hero.mats.forEach(m => m.emissive?.setRGB(0.5 * heat, 0.18 * heat, 0.02 * heat));
+    // dust stream when he comes apart
+    if (dust.visible) {
+      const k = t - T_DUST;
+      for (let i = 0; i < DUST_N; i++) {
+        const [a, b, c] = dustSeed[i];
+        const along = (a - 0.5) * sc * str * 2;
+        const p0 = tmp2.copy(hp).addScaledVector(toBH, along);
+        const pull = smooth((k - b * 1.5) / 2.2);
+        const spiral = (1 - pull) * 0.6 * D * 0.04;
+        p0.lerp(new THREE.Vector3(0, 0, 0), pull * 0.96);
+        p0.x += Math.cos(c * 20 + t * 4) * spiral; p0.y += Math.sin(c * 20 + t * 4) * spiral;
+        dustPos.set([p0.x, p0.y, p0.z], i * 3);
+      }
+      dustGeo.attributes.position.needsUpdate = true;
+      dust.material.opacity = 0.95 * (1 - smooth((t - st('horizon') - 2.5) / 2));
+    }
+  } else if (s.key === 'friend') {
+    // far away, at the friend's ship: he's a tiny red smudge stuck at the edge
+    const shipPos = camDir.clone().multiplyScalar(D * 0.95);
+    ship.position.copy(shipPos); ship.quaternion.setFromUnitVectors(new THREE.Vector3(1, 0, 0), side.clone());
+    camPos = shipPos.clone().add(side.clone().multiplyScalar(-3.5)).add(new THREE.Vector3(0, 1.4, 0)).addScaledVector(camDir, 5);
+    look = new THREE.Vector3(0, -D * 0.05, 0);
+    heroRoot.visible = true;
+    heroRoot.position.copy(side).multiplyScalar(1.12).add(new THREE.Vector3(0, 0.35, 0));
+    heroRoot.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), heroRoot.position.clone().negate().normalize());
+    const freeze = smooth((t - s.start) / 3.5);
+    heroRoot.scale.set(0.06, 0.09 * (1 + 0.5 * (1 - freeze)), 0.06);
+    hero.mats.forEach(m => { m.color.copy(m.userData.base).lerp(RED, 0.75 * freeze); m.emissive?.setRGB(0.4 * (1 - freeze), 0.05, 0); m.opacity = 1; });
+    hero.shL.rotation.z = -1.2; hero.shR.rotation.z = 1.2;
+  } else if (s.key === 'fact') {
+    // supermassive: he drifts across the edge in one piece, waving
+    hero.mats.forEach(m => { m.color.copy(m.userData.base); m.emissive?.setRGB(0, 0, 0); });
+    const a = (t - s.start) / s.dur;
+    const hp = camDir.clone().multiplyScalar(D * 0.45).addScaledVector(side, lerp(D * 0.3, -D * 0.05, a)).add(new THREE.Vector3(0, lerp(-D * 0.02, -D * 0.12, a), 0));
+    heroRoot.position.copy(hp);
+    heroRoot.quaternion.setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.atan2(camDir.x, camDir.z));
+    heroRoot.rotation.z = 0.3;
+    heroRoot.scale.setScalar(D * 0.06);
+    hero.shR.rotation.z = 2.5 + Math.sin(t * 8) * 0.3; hero.shL.rotation.z = -0.2;
+  }
+  hero.mouth.scale.set(1 + 1.2 * env, 0.3 + 2.0 * env, 0.45);
+  hero.head.rotation.x = -0.25 * env;
+
+  if (inside) {
+    camPos.set(0, 0, 3); look.set(0, 0, 0);
+    const pos = streakGeo.attributes.position;
+    for (let i = 0; i < STREAK_N; i++) {
+      const [x, y, z, ph] = streakSeed[i];
+      const k = (ph + (t - s.start) * 0.35) % 1, r1 = lerp(14, 0.4, k), r2 = r1 * 0.82;
+      pos.setXYZ(i * 2, x * r1, y * r1, z * r1 - 2); pos.setXYZ(i * 2 + 1, x * r2, y * r2, z * r2 - 2);
+    }
+    pos.needsUpdate = true;
+    future.position.set(0, -0.5, -2); future.scale.setScalar(0.6 + smooth((t - s.start) / s.dur) * 2.4);
+    scene.background.setRGB(0.01, 0.0, 0.03);
+  } else scene.background.setRGB(0.008, 0.008, 0.03);
+  if (s.key === 'friend') { /* time freeze: no wobble */ }
+  const shake = ['noodle', 'atoms', 'horizon'].includes(s.key) ? D * 0.004 : 0;
+  cam.position.copy(camPos).add(new THREE.Vector3(Math.sin(t * 41) * shake, Math.sin(t * 37) * shake, 0));
+  cam.lookAt(look);
+  cam.fov = s.key === 'horizon' ? lerp(50, 70, smooth((t - s.start) / 2)) : 50; cam.updateProjectionMatrix();
+}
+
+/* =====================  2D overlay  ===================== */
+const F = "system-ui,-apple-system,'Segoe UI',Roboto,Ubuntu,'Noto Sans','DejaVu Sans',sans-serif";
+function txt(s, x, y, size, { weight = 800, color = '#fff', stroke = true, align = 'center', alpha = 1, maxW = 980 } = {}) {
+  ctx.save(); ctx.globalAlpha = clamp(alpha);
+  ctx.font = `${weight} ${size}px ${F}`;
+  const w = ctx.measureText(s).width;
+  if (w > maxW) { size = size * maxW / w; ctx.font = `${weight} ${size}px ${F}`; }
+  ctx.textAlign = align; ctx.textBaseline = 'middle'; ctx.lineJoin = 'round';
+  if (stroke) { ctx.lineWidth = size * 0.17; ctx.strokeStyle = 'rgba(0,0,0,0.85)'; ctx.strokeText(s, x, y); }
+  ctx.fillStyle = color; ctx.fillText(s, x, y); ctx.restore();
+}
+const proj = new THREE.Vector3();
+function toScreen(v, c) { proj.copy(v).project(c); return proj.z > 1 ? null : [(proj.x + 1) / 2 * W, (1 - proj.y) / 2 * H]; }
+function marker(s, label, alpha, color = '#ffd23f') {
+  ctx.save(); ctx.globalAlpha = clamp(alpha); ctx.strokeStyle = color; ctx.lineWidth = 6;
+  ctx.beginPath(); ctx.arc(s[0], s[1], 16, 0, Math.PI * 2); ctx.stroke();
+  ctx.font = `900 46px ${F}`;
+  const w = ctx.measureText(label).width;
+  const dir = s[0] + 110 + w < W - 20 ? 1 : s[0] - 110 - w > 20 ? -1 : 0;
+  ctx.beginPath(); ctx.moveTo(s[0] + 14 * dir, s[1] - 16); ctx.lineTo(s[0] + 90 * dir, s[1] - 90); ctx.stroke();
+  ctx.restore();
+  if (dir) txt(label, s[0] + 100 * dir, s[1] - 112, 46, { weight: 900, color, alpha, align: dir > 0 ? 'left' : 'right' });
+  else txt(label, clamp(s[0], w / 2 + 20, W - w / 2 - 20), s[1] - 116, 46, { weight: 900, color, alpha });
+}
+function bubble(text, x, y, alpha) {
+  ctx.save(); ctx.globalAlpha = clamp(alpha); ctx.font = `800 40px ${F}`;
+  const w = ctx.measureText(text).width + 44, h = 70, bx = clamp(x - w / 2, 130, W - 24 - w), by = y - h - 34, tx = clamp(x, bx + 30, bx + w - 30);
+  ctx.fillStyle = '#fff'; ctx.strokeStyle = '#111'; ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.roundRect(bx, by, w, h, 22); ctx.fill(); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(tx - 14, by + h - 2); ctx.lineTo(clamp(x, bx, bx + w), y - 6); ctx.lineTo(tx + 14, by + h - 2); ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.fillRect(tx - 12, by + h - 8, 24, 8);
+  ctx.fillStyle = '#111'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(text, bx + w / 2, by + h / 2 + 1);
+  ctx.restore();
+}
+const MX = 56, MY = 420, MW = 46, MH = 720, LG_MIN = Math.log10(20), LG_MAX = Math.log10(1e13);
+const TICKS = [[9.46e12, '1 light-year'], [1.5e8, 'Earth–Sun'], [3800, 'noodle zone'], [29.5, 'horizon']];
+const hp = new THREE.Vector3();
+function drawHUD(t) {
+  ctx.drawImage(renderer.domElement, 0, 0, W, H);
+  if (t >= T_FLASH) {
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H);
+    const a1 = smooth((t - T_MORAL) / 0.35), a2 = smooth((t - T_MORAL - 0.45) / 0.35);
+    txt('Moral of the story:', W / 2, 880 - (1 - a1) * 20, 64, { weight: 600, color: '#111', stroke: false, alpha: a1 });
+    txt('stay out of the noodle zone.', W / 2, 990 - (1 - a2) * 20, 80, { weight: 900, color: '#111', stroke: false, alpha: a2 });
+    return;
+  }
+  const s = stageAt(t), showA = smooth((t - s.start - 0.5) / 0.3);
+  if (s.key === 'far' || s.key === 'ship') { const p = toScreen(bh.position, cam); if (p && s.key === 'far') marker(p, 'black hole', showA, '#ffb36b'); }
+  if (s.key === 'ship') { const age = t - s.start - 2.0; ship.localToWorld(hp.set(1.4, 1.0, 0.8)); const p = toScreen(hp, cam); if (p && age > 0 && age < 2) bubble("bro don't", p[0], p[1], 1 - smooth((age - 1.8) / 0.2)); }
+  if (s.key === 'friend') {
+    heroRoot.getWorldPosition(hp); const p = toScreen(hp, cam); if (p) marker(p, 'you (frozen)', showA, '#ff6b6b');
+    const age = t - s.start - 3.0; ship.localToWorld(hp.set(1.4, 1.0, 0.8)); const q = toScreen(hp, cam); if (q && age > 0 && age < 2.2) bubble('...bro?', q[0], q[1], 1 - smooth((age - 2.0) / 0.2));
+  }
+  if (s.key === 'fact') { heroRoot.getWorldPosition(hp); const p = toScreen(hp, cam); if (p) marker(p, 'him (fine, for now)', showA); }
+  if (s.key === 'inside') { const p = toScreen(future.position, cam); if (p) marker(p, 'the center (your future)', showA, '#bcd2ff'); }
+  // title
+  txt('What if you fell', W / 2, 190, 66, { weight: 800 });
+  txt('into a black hole?', W / 2, 268, 66, { weight: 800 });
+  // distance bar
+  if (s.dist) {
+    const d = ease(t, 'dist'), k = clamp((Math.log10(d) - LG_MIN) / (LG_MAX - LG_MIN));
+    ctx.save(); ctx.fillStyle = 'rgba(0,0,0,0.45)'; ctx.fillRect(MX, MY, MW, MH);
+    ctx.fillStyle = k > 0.6 ? '#7df9ff' : k > 0.25 ? '#ffd23f' : '#ff3b3b'; ctx.fillRect(MX, MY + MH * (1 - k), MW, MH * k);
+    ctx.lineWidth = 5; ctx.strokeStyle = '#fff'; ctx.strokeRect(MX, MY, MW, MH); ctx.restore();
+    txt('distance', MX + MW / 2 + 22, MY - 34, 30, { weight: 800 });
+    for (const [v, name] of TICKS) { const y = MY + MH * (1 - (Math.log10(v) - LG_MIN) / (LG_MAX - LG_MIN)); ctx.fillStyle = '#fff'; ctx.fillRect(MX + MW, y - 2, 10, 4); txt(name, MX + MW + 16, y, 26, { weight: 700, align: 'left' }); }
+  }
+  // stretched BOMBOCLAT
+  const sh = shoutAt(t);
+  if (sh) {
+    const age = t - sh.t, len = shoutLen(sh), pop = 1 + 0.35 * Math.max(0, 1 - age / 0.12), fade = 1 - smooth((age - (len - 0.25)) / 0.25);
+    const stretch = 1 / sh.rate, sy = 1 / Math.sqrt(stretch);
+    ctx.save(); ctx.translate(W / 2 + Math.sin(t * 61) * 4, 1065); ctx.rotate((sh.i % 2 ? 1 : -1) * 0.05); ctx.scale(1, sy);
+    const col = sh.key === 'friend' ? '#ff6b6b' : sh.rate < 0.7 ? '#ff9f1c' : '#ffd23f';
+    txt(sh.word, 0, 0, 96 * pop, { weight: 900, color: col, alpha: fade, maxW: 980 });
+    ctx.restore();
+  }
+  // captions
+  const a = smooth((t - s.start) / 0.18), off = (1 - a) * 22;
+  txt(s.top, W / 2, 1190 + off, 56, { weight: 700, color: '#eee', alpha: a });
+  const bigCol = s.key === 'friend' ? '#ff6b6b' : s.key === 'inside' || s.key === 'fact' ? '#bcd2ff' : s.dist > 1e6 ? '#7df9ff' : s.dist > 500 ? '#ffd23f' : '#ff5a3b';
+  txt(s.big, W / 2, 1300 + off, 124, { weight: 900, color: bigCol, alpha: a });
+  s.label.split('\n').forEach((line, i) => txt(line, W / 2, 1412 + i * 64 + off, 52, { weight: 700, alpha: a }));
+  // transitions
+  const cut = (t0, col = '0,0,0') => { if (t > t0 - 0.25 && t < t0) { ctx.fillStyle = `rgba(${col},${smooth((t - t0 + 0.25) / 0.25)})`; ctx.fillRect(0, 0, W, H); } if (t >= t0 && t < t0 + 0.35) { ctx.fillStyle = `rgba(${col},${1 - smooth((t - t0) / 0.35)})`; ctx.fillRect(0, 0, W, H); } };
+  cut(st('lens')); cut(st('friend')); cut(st('inside'), '255,255,255'); cut(st('fact'));
+  if (t > T_FLASH - 0.5) { ctx.fillStyle = `rgba(255,255,255,${smooth((t - T_FLASH + 0.5) / 0.5)})`; ctx.fillRect(0, 0, W, H); }
+}
+
+/* =====================  audio  ===================== */
+function noiseBuf(ac, sec, brown) {
+  const n = Math.floor(ac.sampleRate * sec), b = ac.createBuffer(1, n, ac.sampleRate), d = b.getChannelData(0);
+  const r = rng(brown ? 3 : 4); let last = 0;
+  for (let i = 0; i < n; i++) { const w = r() * 2 - 1; if (brown) { last = (last + 0.02 * w) / 1.02; d[i] = last * 3.5; } else d[i] = w; }
+  return b;
+}
+function curve(k) { const n = 2049, c = new Float32Array(n); for (let i = 0; i < n; i++) { const x = i * 2 / (n - 1) - 1; c[i] = (1 + k) * x / (1 + k * Math.abs(x)); } return c; }
+function buildAudio(ac, T0, dests, buf = SHOUT_BUF) {
+  const at = s => T0 + Math.max(0, s);
+  const r = rng(2024);
+  const comp = ac.createDynamicsCompressor();
+  comp.threshold.value = -14; comp.knee.value = 8; comp.ratio.value = 10; comp.attack.value = 0.002; comp.release.value = 0.25;
+  const master = ac.createGain(); master.gain.value = 0.85; comp.connect(master); dests.forEach(d => master.connect(d));
+  const white = noiseBuf(ac, 3, false), brown = noiseBuf(ac, 4, true);
+  const src = (b, loop) => { const s = ac.createBufferSource(); s.buffer = b; s.loop = !!loop; return s; };
+  const biq = (type, f, q = 1) => { const b = ac.createBiquadFilter(); b.type = type; b.frequency.value = f; b.Q.value = q; return b; };
+  const gain = v => { const g = ac.createGain(); g.gain.value = v; return g; };
+  const env = (g, time, peak, atk, rel) => { g.gain.setValueAtTime(0.0001, time); g.gain.exponentialRampToValueAtTime(peak, time + atk); g.gain.exponentialRampToValueAtTime(0.0001, time + atk + rel); };
+  const noiseShot = (time, dur, type, f, q, peak, atk = 0.01) => { const n = src(white, true), fl = biq(type, f, q), g = gain(0.0001); env(g, time, peak, Math.min(atk, dur / 2), dur); n.connect(fl); fl.connect(g); g.connect(comp); n.start(time, (time * 7.3) % 2); n.stop(time + atk + dur + 0.1); return fl; };
+  const tone = (time, f, dur, peak, type = 'sine', f1 = null) => { const o = ac.createOscillator(), g = gain(0.0001); o.type = type; o.frequency.setValueAtTime(f, time); if (f1) o.frequency.exponentialRampToValueAtTime(f1, time + dur); env(g, time, peak, 0.01, dur); o.connect(g); g.connect(comp); o.start(time); o.stop(time + dur + 0.05); };
+  const thump = (time, amt, f0 = 95, f1 = 30, d = 0.45) => { const o = ac.createOscillator(), g = gain(0.0001); o.frequency.setValueAtTime(f0, time); o.frequency.exponentialRampToValueAtTime(f1, time + d * 0.7); env(g, time, amt, 0.01, d); o.connect(g); g.connect(comp); o.start(time); o.stop(time + d + 0.05); };
+  /* stretched bombaclats */
+  const echo = ac.createDelay(1.5), fb = gain(0.45), wet = gain(0.55); echo.delayTime.value = 0.32; echo.connect(fb); fb.connect(echo); echo.connect(wet); wet.connect(comp);
+  for (const sh of SHOUTS) {
+    if (!buf) break;
+    const s = src(buf); s.playbackRate.value = sh.rate;
+    const lp = biq('lowpass', sh.rate < 0.5 ? 900 : 8000), g = gain(sh.rate < 0.5 ? 1.1 : 0.9);
+    s.connect(lp); lp.connect(g); g.connect(comp); if (sh.rate < 0.9) g.connect(echo);
+    s.start(at(sh.t)); s.stop(at(sh.end));
+  }
+  /* ship hum, jump whoosh */
+  { const o = ac.createOscillator(), g = gain(0); o.type = 'triangle'; o.frequency.value = 110; o.connect(g); g.connect(comp); g.gain.setTargetAtTime(0.04, at(0), 0.3); g.gain.setTargetAtTime(0, at(T_JUMP + 0.5), 0.3); o.start(at(0)); o.stop(at(st('lens'))); }
+  { const fl = noiseShot(at(T_JUMP), 1.2, 'bandpass', 300, 1.3, 0.3, 0.4); fl.frequency.setValueAtTime(300, at(T_JUMP)); fl.frequency.exponentialRampToValueAtTime(1800, at(T_JUMP + 1.2)); }
+  /* the black hole drone: deeper and louder the closer you get */
+  { const g = gain(0), lp = biq('lowpass', 200);
+    for (const f of [36.7, 55, 73.4]) { const o = ac.createOscillator(); o.type = 'sawtooth'; o.frequency.value = f; o.connect(lp); o.start(at(st('far'))); o.stop(at(st('friend'))); }
+    lp.connect(g); g.connect(comp);
+    const lv = { far: 0.02, lens: 0.05, disk: 0.08, pull: 0.11, spag: 0.14, noodle: 0.17, atoms: 0.2, horizon: 0.24 };
+    for (const [k, v] of Object.entries(lv)) { g.gain.setTargetAtTime(v, at(st(k)), 0.6); lp.frequency.setTargetAtTime(200 + v * 1500, at(st(k)), 0.8); }
+    g.gain.setValueAtTime(0, at(st('friend'))); }
+  /* disk hiss */
+  { const n = src(white, true), bp = biq('bandpass', 2600, 0.6), g = gain(0); n.connect(bp); bp.connect(g); g.connect(comp);
+    g.gain.setTargetAtTime(0.06, at(st('disk')), 0.6); g.gain.setTargetAtTime(0.12, at(st('noodle')), 0.6); g.gain.setValueAtTime(0, at(st('friend')));
+    n.start(at(0)); n.stop(at(st('friend') + 0.1)); }
+  /* stretching creaks */
+  for (const k of ['pull', 'spag', 'noodle']) { tone(at(st(k) + 1.6), 320, 1.4, 0.06, 'sawtooth', 70); tone(at(st(k) + 1.8), 260, 1.6, 0.05, 'sawtooth', 60); }
+  /* coming apart into atoms */
+  for (let i = 0; i < 70; i++) noiseShot(at(T_DUST + r() * 3), 0.015, 'highpass', 3500, 0.7, 0.08 + r() * 0.12);
+  /* horizon: whoosh, then everything goes muffled */
+  { const fl = noiseShot(at(st('horizon') + 0.3), 2.2, 'bandpass', 200, 1.1, 0.5, 1.4); fl.frequency.setValueAtTime(200, at(st('horizon') + 0.3)); fl.frequency.exponentialRampToValueAtTime(3000, at(st('horizon') + 2)); }
+  thump(at(st('horizon') + 2.4), 1.0, 70, 20, 1.6);
+  /* friend: quiet ship hum */
+  { const o = ac.createOscillator(), g = gain(0); o.frequency.value = 98; o.connect(g); g.connect(comp); g.gain.setTargetAtTime(0.03, at(st('friend')), 0.3); g.gain.setValueAtTime(0, at(st('inside'))); o.start(at(st('friend'))); o.stop(at(st('inside') + 0.1)); }
+  /* inside: eerie chord sliding down into your future */
+  { const g = gain(0); for (const f of [130.8, 155.6, 196, 233]) { const o = ac.createOscillator(); o.type = 'triangle'; o.frequency.setValueAtTime(f, at(st('inside'))); o.frequency.exponentialRampToValueAtTime(f * 0.5, at(st('fact'))); o.connect(g); o.start(at(st('inside'))); o.stop(at(st('fact'))); }
+    g.connect(comp); g.gain.setTargetAtTime(0.06, at(st('inside')), 0.4); g.gain.setTargetAtTime(0, at(st('fact') - 0.3), 0.1); }
+  /* fact: calm + sparkle */
+  { const g = gain(0); for (const f of [220, 277.2, 329.6]) { const o = ac.createOscillator(); o.frequency.value = f; o.connect(g); o.start(at(st('fact'))); o.stop(at(T_FLASH)); } g.connect(comp); g.gain.setTargetAtTime(0.035, at(st('fact')), 0.5); }
+  for (const [k, f] of [[0, 659], [0.5, 784], [1.0, 988]]) tone(at(st('fact') + 2.4 + k), f, 1.2, 0.05);
+  master.gain.setValueAtTime(0.85, at(T_FLASH - 0.01)); master.gain.setValueAtTime(0, at(T_FLASH)); master.gain.setValueAtTime(0.85, at(T_MORAL + 0.3));
+  for (const f of [880, 1320]) tone(at(T_MORAL + 0.35), f, 1.8, 0.25);
+}
+
+/* =====================  playback / recording  ===================== */
+const statusEl = document.getElementById('status');
+const playBtn = document.getElementById('play'), recBtn = document.getElementById('rec');
+const FIXED_T = params.has('t') ? parseFloat(params.get('t')) : null;
+if (params.has('clean')) document.body.classList.add('clean');
+let ac = null, T0 = 0, mode = null, rec = null, chunks = [], mime = '';
+async function start(record) {
+  if (mode) return;
+  playBtn.disabled = recBtn.disabled = true;
+  await shoutReady;
+  ac = new AudioContext({ sampleRate: 48000 }); await ac.resume();
+  const dests = [ac.destination]; let streamDest = null;
+  if (record) { streamDest = ac.createMediaStreamDestination(); dests.push(streamDest); }
+  T0 = ac.currentTime + 0.4; buildAudio(ac, T0, dests);
+  if (record) {
+    const vs = out.captureStream(30);
+    const stream = new MediaStream([...vs.getVideoTracks(), ...streamDest.stream.getAudioTracks()]);
+    mime = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm', 'video/mp4'].find(m => window.MediaRecorder && MediaRecorder.isTypeSupported(m)) || '';
+    rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 16e6, audioBitsPerSecond: 192000 });
+    chunks = []; rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+    rec.onstop = () => { const name = `black_hole.${mime.includes('mp4') ? 'mp4' : 'webm'}`; const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(chunks, { type: mime })); a.download = name; a.click(); statusEl.textContent = `saved ${name}`; };
+    rec.start(250);
+  }
+  mode = record ? 'rec' : 'play';
+}
+function finish() { if (rec && rec.state !== 'inactive') rec.stop(); rec = null; mode = null; ac.close(); ac = null; playBtn.disabled = recBtn.disabled = false; }
+playBtn.onclick = () => start(false); recBtn.onclick = () => start(true);
+function frame(t) { update(t); renderer.render(scene, cam); drawHUD(t); }
+function loop() {
+  requestAnimationFrame(loop);
+  const t = Math.max(0, FIXED_T ?? (mode && ac ? ac.currentTime - T0 : 0));
+  frame(t);
+  if (mode) { statusEl.textContent = `${mode === 'rec' ? '● REC' : '▶'} ${t.toFixed(1)} / ${DUR.toFixed(1)}s`; if (t > DUR + 0.2) finish(); }
+}
+loop();
+window.__louder = { buildAudio, DUR, frame, shoutReady, STAGES };
+</script>
+</body>
+</html>

@@ -1,0 +1,585 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Flat Earth</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;color:#fff;font-family:system-ui,sans-serif;overflow:hidden}
+  body{display:flex;align-items:center;justify-content:center}
+  #out{height:100vh;aspect-ratio:9/16;max-width:100vw;display:block;background:#111}
+  #ui{position:fixed;top:12px;left:12px;display:flex;gap:8px;z-index:2}
+  button{font:600 14px system-ui,sans-serif;padding:9px 14px;border-radius:8px;border:0;cursor:pointer;background:#eee;color:#111}
+  button#rec{background:#e5383b;color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  #status{position:fixed;bottom:12px;left:12px;font:13px ui-monospace,monospace;opacity:.85;z-index:2}
+  body.clean #ui,body.clean #status{display:none}
+</style>
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}
+</script>
+</head>
+<body>
+<div id="ui">
+  <button id="play">▶ Preview</button>
+  <button id="rec">● Record video</button>
+</div>
+<canvas id="out" width="1080" height="1920"></canvas>
+<div id="status">ready</div>
+
+<script type="module">
+import * as THREE from 'three';
+
+/* ============================================================
+   What if the Earth was flat?
+   ?t=12.5  -> still frame at that time     ?clean -> hide buttons
+   ============================================================ */
+const params = new URLSearchParams(location.search);
+const W = 1080, H = 1920;
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+const smooth = x => { x = clamp(x); return x * x * (3 - 2 * x); };
+const lerp = (a, b, t) => a + (b - a) * t;
+function rng(seed) {
+  return () => {
+    seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+    let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+
+/* =====================  timeline  ===================== */
+// key, top, big, caption, seconds, view ('orbit' | 'ground'), ground tilt in degrees, where he is on the disk (0 = center, 1 = edge)
+const DEFS = [
+  ['intro', 'Earth, but...', 'Flat.', 'Same mass. Just squished\ninto a pancake.', 5.0, 'orbit', 0, 0],
+  ['center', 'At the center', 'Normal gravity', 'Gravity pulls you straight down.\nLife is good.', 4.6, 'ground', 0, 0.02],
+  ['uphill', 'Walking toward the edge', 'Uphill. Always.', 'Gravity pulls toward the middle,\nso every step feels like a hill.', 5.2, 'ground', 30, 0.5],
+  ['oceans', 'The oceans', 'One giant dome', 'All the water slides to the center\nand piles up into a mega-ocean.', 5.4, 'orbit', 0, 0],
+  ['air', 'The air', 'No air at the edge', "The atmosphere pools in the middle too.\nNear the edge you can't breathe.", 5.0, 'orbit', 0, 0],
+  ['edge', 'At the edge', 'A 90° wall', 'Gravity points sideways.\nThe ground turns into a cliff.', 5.0, 'ground', 80, 0.97],
+  ['falloff', 'Can you fall off?', 'Nope.', 'Gravity pulls you back.\nYou just walk around the rim...', 5.4, 'orbit', 0, 1],
+  ['other', 'The other side', 'Upside-down people', 'Both sides are walkable.\nLike a coin with people on it.', 5.0, 'orbit', 0, 1],
+  ['sunrise', 'Sunrise', 'Everywhere at once', 'The Sun lights the whole disk\nat the same time. No time zones.', 5.0, 'orbit', 0, 0],
+  ['collapse', 'But then...', '~1 hour', 'Gravity crushes it back\ninto a ball. A molten one.', 5.6, 'orbit', 0, 0],
+  ['fact', 'Fun fact', 'Physics 1 – Flat Earth 0', 'Anything this big HAS to be round.\nThat is why every planet is a ball.', 5.4, 'orbit', 0, 0],
+];
+const STAGES = [];
+{ let s = 0; for (const [key, top, big, label, d, view, tilt, where] of DEFS) { STAGES.push({ key, top, big, label, start: s, dur: d, view, tilt, where }); s += d; } }
+const stage = k => STAGES.find(x => x.key === k);
+const st = k => stage(k).start;
+const T_FLASH = st('fact') + stage('fact').dur;
+const T_MORAL = T_FLASH + 0.45;
+const DUR = T_MORAL + 4.4;
+function stageIndex(t) { let i = 0; for (let k = 0; k < STAGES.length; k++) if (t >= STAGES[k].start) i = k; return i; }
+const stageAt = t => STAGES[stageIndex(t)];
+
+/* ---------- the shout clip ---------- */
+const SHOUT_B64 = "__SHOUT_B64__";
+let SHOUT_BUF = null, SHOUT_ENV = null, SHOUT_DUR = 1.33;
+const SHOUTS = STAGES.filter(s => s.key !== 'sunrise').map((s, i) => ({ t: s.start + (s.key === 'intro' ? 2.8 : s.key === 'collapse' ? 1.6 : 0.3), key: s.key, i, rate: s.key === 'collapse' ? 0.75 : 1 }));
+const shoutLen = sh => SHOUT_DUR / sh.rate;
+function shoutAt(t) { for (let i = SHOUTS.length - 1; i >= 0; i--) { const sh = SHOUTS[i]; if (t >= sh.t) return t < sh.t + shoutLen(sh) ? sh : null; } return null; }
+function shoutEnv(t) { const sh = shoutAt(t); if (!sh || !SHOUT_ENV) return 0; return SHOUT_ENV[clamp(Math.floor((t - sh.t) * sh.rate * 100), 0, SHOUT_ENV.length - 1)] || 0; }
+async function loadShout() {
+  const bytes = Uint8Array.from(atob(SHOUT_B64), c => c.charCodeAt(0));
+  const oc = new OfflineAudioContext(1, 1, 48000);
+  SHOUT_BUF = await oc.decodeAudioData(bytes.buffer); SHOUT_DUR = SHOUT_BUF.duration;
+  const d = SHOUT_BUF.getChannelData(0), w = Math.floor(SHOUT_BUF.sampleRate / 100);
+  const env = []; let mx = 0;
+  for (let i = 0; i < d.length; i += w) { let a = 0; for (let j = i; j < Math.min(i + w, d.length); j++) a += d[j] * d[j]; const r = Math.sqrt(a / w); env.push(r); mx = Math.max(mx, r); }
+  SHOUT_ENV = env.map(v => Math.pow(v / mx, 0.6));
+}
+const shoutReady = loadShout();
+
+/* =====================  shared  ===================== */
+const out = document.getElementById('out');
+const ctx = out.getContext('2d');
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(1); renderer.setSize(W, H, false);
+renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+const matCache = {};
+const M = c => matCache[c] ??= new THREE.MeshStandardMaterial({ color: c, roughness: 0.85, flatShading: true });
+const G = {
+  leg: new THREE.BoxGeometry(0.17, 0.75, 0.2).translate(0, -0.375, 0),
+  arm: new THREE.CapsuleGeometry(0.07, 0.42, 3, 6).translate(0, -0.28, 0),
+  body: new THREE.CapsuleGeometry(0.25, 0.45, 4, 8),
+  head: new THREE.IcosahedronGeometry(0.23, 1),
+  eye: new THREE.SphereGeometry(0.04, 8, 6),
+  mouth: new THREE.SphereGeometry(0.065, 12, 8),
+};
+function makePerson(shirt, pants, skin) {
+  const g = new THREE.Group();
+  const add = (geo, m, x, y, z, parent = g) => { const o = new THREE.Mesh(geo, m); o.position.set(x, y, z); o.castShadow = true; parent.add(o); return o; };
+  const pivot = (x, y) => { const p = new THREE.Group(); p.position.set(x, y, 0); g.add(p); return p; };
+  const hipL = pivot(-0.11, 0.78), hipR = pivot(0.11, 0.78);
+  add(G.leg, M(pants), 0, 0, 0, hipL); add(G.leg, M(pants), 0, 0, 0, hipR);
+  add(G.body, M(shirt), 0, 1.12, 0);
+  const shL = pivot(-0.33, 1.38), shR = pivot(0.33, 1.38);
+  add(G.arm, M(shirt), 0, 0, 0, shL); add(G.arm, M(shirt), 0, 0, 0, shR);
+  const head = add(G.head, M(skin), 0, 1.66, 0);
+  add(G.eye, M(0x111111), -0.08, 0.05, 0.2, head); add(G.eye, M(0x111111), 0.08, 0.05, 0.2, head);
+  const mouth = add(G.mouth, M(0x2a0a0a), 0, -0.08, 0.2, head); mouth.scale.set(1, 0.45, 0.45);
+  return { g, hipL, hipR, shL, shR, head, mouth };
+}
+function walkPose(p, t, speed, env) {
+  const s = Math.sin(t * speed);
+  p.hipL.rotation.x = s * 0.6; p.hipR.rotation.x = -s * 0.6;
+  p.shL.rotation.x = -s * 0.5; p.shR.rotation.x = s * 0.5;
+  p.shL.rotation.z = -0.12; p.shR.rotation.z = 0.12;
+  p.mouth.scale.set(1 + 1.2 * env, 0.3 + 2.0 * env, 0.45);
+  p.head.rotation.x = -0.25 * env;
+}
+const glowTex = (() => {
+  const c = document.createElement('canvas'); c.width = c.height = 64;
+  const x = c.getContext('2d'), g = x.createRadialGradient(32, 32, 0, 32, 32, 32);
+  g.addColorStop(0, 'rgba(255,255,255,1)'); g.addColorStop(0.35, 'rgba(255,255,255,0.55)'); g.addColorStop(1, 'rgba(255,255,255,0)');
+  x.fillStyle = g; x.fillRect(0, 0, 64, 64);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+})();
+const glowSprite = (color, size) => { const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTex, color, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true })); s.scale.setScalar(size); return s; };
+function hash3(x, y, z) { const s = Math.sin(x * 127.1 + y * 311.7 + z * 74.7) * 43758.5453; return s - Math.floor(s); }
+function vnoise(x, y, z) {
+  const xi = Math.floor(x), yi = Math.floor(y), zi = Math.floor(z);
+  const f = v => v * v * (3 - 2 * v), xf = f(x - xi), yf = f(y - yi), zf = f(z - zi);
+  let v = 0;
+  for (let a = 0; a < 2; a++) for (let b = 0; b < 2; b++) for (let c = 0; c < 2; c++) v += hash3(xi + a, yi + b, zi + c) * (a ? xf : 1 - xf) * (b ? yf : 1 - yf) * (c ? zf : 1 - zf);
+  return v;
+}
+const fbm = (x, y, z) => vnoise(x, y, z) * 0.55 + vnoise(x * 2.1, y * 2.1, z * 2.1) * 0.3 + vnoise(x * 4.3, y * 4.3, z * 4.3) * 0.15;
+
+/* =====================  orbit view: the morphing disk  ===================== */
+const orbit = new THREE.Scene(); orbit.background = new THREE.Color(0x03040c);
+const camO = new THREE.PerspectiveCamera(45, W / H, 0.1, 5000);
+orbit.add(new THREE.AmbientLight(0xffffff, 0.35));
+const sunO = new THREE.DirectionalLight(0xffffff, 2.4); sunO.position.set(-20, 30, 20); orbit.add(sunO);
+const sunSprite = glowSprite(0xfff1c8, 18); orbit.add(sunSprite);
+{
+  const r = rng(5150), n = 2500, pos = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) { const u = r() * 2 - 1, a = r() * Math.PI * 2, s = Math.sqrt(1 - u * u); pos.set([Math.cos(a) * s * 1500, u * 1500, Math.sin(a) * s * 1500], i * 3); }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  orbit.add(new THREE.Points(g, new THREE.PointsMaterial({ color: 0xffffff, size: 2.2, sizeAttenuation: false })));
+}
+const RD = 20, RS = 7.2, THICK = 0.7;
+const diskGeo = new THREE.RingGeometry(0.001, RD, 220, 70).rotateX(-Math.PI / 2);
+const NV = diskGeo.attributes.position.count;
+const flatPos = Float32Array.from(diskGeo.attributes.position.array), spherePos = new Float32Array(NV * 3);
+const baseCol = new Float32Array(NV * 3), isOcean = new Uint8Array(NV), radius = new Float32Array(NV);
+diskGeo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(NV * 3), 3));
+{
+  const c = new THREE.Color();
+  for (let i = 0; i < NV; i++) {
+    const x = flatPos[i * 3], z = flatPos[i * 3 + 2], r = Math.hypot(x, z), a = Math.atan2(z, x);
+    radius[i] = r / RD;
+    const th = (r / RD) * Math.PI;          // centre -> north pole, rim -> south pole
+    spherePos.set([RS * Math.sin(th) * Math.cos(a), RS * Math.cos(th), RS * Math.sin(th) * Math.sin(a)], i * 3);
+    const n = fbm(x * 0.18 + 3, z * 0.18, 1.7);
+    if (r < 1.6) c.set(0xf4f7fb);
+    else if (r > RD * 0.93) c.set(0xf4f7fb);                    // the "ice wall"
+    else if (n > 0.53) c.set(n > 0.62 ? 0x8a7a4a : 0x4f9a44);
+    else { c.set(n > 0.48 ? 0x3a86c8 : 0x1f5fa8); isOcean[i] = 1; }
+    baseCol.set([c.r, c.g, c.b], i * 3);
+  }
+}
+const disk = new THREE.Mesh(diskGeo, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9, side: THREE.DoubleSide, emissive: 0xff3a0a, emissiveIntensity: 0 }));
+orbit.add(disk);
+const rim = new THREE.Mesh(new THREE.CylinderGeometry(RD, RD, THICK, 220, 1, true).translate(0, -THICK / 2, 0), M(0x7a6a58)); orbit.add(rim);
+const under = new THREE.Mesh(new THREE.RingGeometry(0.001, RD, 220, 20).rotateX(Math.PI / 2).translate(0, -THICK, 0), (() => {
+  const g = new THREE.CanvasTexture((() => { const c = document.createElement('canvas'); c.width = c.height = 256; const x = c.getContext('2d'); x.fillStyle = '#2a6fb0'; x.fillRect(0, 0, 256, 256); const r = rng(4); for (let i = 0; i < 40; i++) { x.fillStyle = r() < 0.5 ? '#4f9a44' : '#8a7a4a'; x.beginPath(); x.ellipse(r() * 256, r() * 256, 10 + r() * 30, 8 + r() * 22, r() * 3, 0, 7); x.fill(); } return c; })());
+  g.colorSpace = THREE.SRGBColorSpace; return new THREE.MeshStandardMaterial({ map: g, roughness: 0.9 });
+})());
+orbit.add(under);
+// water + air domes
+const waterDome = new THREE.Mesh(new THREE.SphereGeometry(1, 64, 24, 0, Math.PI * 2, 0, Math.PI / 2), new THREE.MeshStandardMaterial({ color: 0x2f7fd0, roughness: 0.2, metalness: 0.1, transparent: true, opacity: 0.85 }));
+orbit.add(waterDome);
+const airDome = new THREE.Mesh(new THREE.SphereGeometry(1, 64, 24, 0, Math.PI * 2, 0, Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0x9fd8ff, transparent: true, opacity: 0.16, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }));
+orbit.add(airDome);
+// him, giant and not to scale
+const heroO = makePerson(0xff6b2c, 0x1d3557, 0xf1c27d); heroO.g.scale.setScalar(1.3); orbit.add(heroO.g);
+const others = [0x4ea8de, 0x80ed99, 0x9b5de5].map((c, i) => { const p = makePerson(c, 0x333333, [0xc68642, 0x8d5524, 0xffdbac][i]); p.g.scale.setScalar(1.1); orbit.add(p.g); return p; });
+// gravity arrows
+const arrows = [];
+for (let i = 0; i < 9; i++) { const a = new THREE.ArrowHelper(new THREE.Vector3(0, -1, 0), new THREE.Vector3(), 2.4, 0xffd23f, 0.6, 0.35); orbit.add(a); arrows.push(a); }
+
+// "up" for someone standing at disk radius r (top side), roughly how a finite disk's gravity tilts toward the middle
+const tiltDeg = u => 85 * Math.pow(clamp(u), 2.2);
+function standOnDisk(p, u, ang, under = false) {
+  const r = u * RD, x = Math.cos(ang) * r, z = Math.sin(ang) * r;
+  const inward = new THREE.Vector3(-Math.cos(ang), 0, -Math.sin(ang));
+  const tilt = THREE.MathUtils.degToRad(tiltDeg(u));
+  const up = new THREE.Vector3(0, under ? -1 : 1, 0).multiplyScalar(Math.cos(tilt)).addScaledVector(inward, -Math.sin(tilt)).normalize();
+  p.g.position.set(x, under ? -THICK : 0, z);
+  p.g.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), up);
+  return up;
+}
+
+/* =====================  ground view (meters): gravity is "down", the ground tilts  ===================== */
+const ground = new THREE.Scene();
+const SKY = new THREE.Color(0x8ecbff);
+ground.background = SKY.clone(); ground.fog = new THREE.Fog(SKY.clone(), 40, 200);
+const camG = new THREE.PerspectiveCamera(50, W / H, 0.05, 1000);
+ground.add(new THREE.HemisphereLight(0xdff0ff, 0x5a7a4a, 1.15));
+const sunG = new THREE.DirectionalLight(0xfff2dd, 2.2); sunG.position.set(8, 20, 12); sunG.castShadow = true;
+sunG.shadow.mapSize.set(2048, 2048); Object.assign(sunG.shadow.camera, { left: -15, right: 15, top: 15, bottom: -15, near: 1, far: 60 }); ground.add(sunG);
+const slope = new THREE.Group(); ground.add(slope);
+{
+  const g = new THREE.Mesh(new THREE.PlaneGeometry(300, 300), M(0x7cc46b)); g.rotation.x = -Math.PI / 2; g.receiveShadow = true; slope.add(g);
+  const path = new THREE.Mesh(new THREE.PlaneGeometry(2.2, 300), M(0xc9c1ae)); path.rotation.x = -Math.PI / 2; path.position.y = 0.01; path.receiveShadow = true; slope.add(path);
+}
+// trees stand vertically (along gravity), not perpendicular to the ground
+const trees = [];
+{
+  const r = rng(7), trunkG = new THREE.CylinderGeometry(0.12, 0.18, 1.6, 6).translate(0, 0.8, 0), leaf = new THREE.IcosahedronGeometry(1, 0).translate(0, 2.3, 0);
+  for (let i = 0; i < 22; i++) {
+    const g = new THREE.Group(); g.add(new THREE.Mesh(trunkG, M(0x7a5230)), new THREE.Mesh(leaf, M(0x4caf50)));
+    g.children.forEach(m => m.castShadow = true);
+    const side = i % 2 ? 1 : -1;
+    trees.push({ g, lx: side * (2.6 + r() * 6), lz: -30 + r() * 34, s: 0.8 + r() * 0.8 }); ground.add(g);
+  }
+}
+const heroG = makePerson(0xff6b2c, 0x1d3557, 0xf1c27d); ground.add(heroG.g);
+// a little stream that always runs "downhill", toward the middle of the disk
+const DROP_N = 60;
+const drops = Array.from({ length: DROP_N }, () => { const m = new THREE.Mesh(new THREE.SphereGeometry(0.06, 8, 6), new THREE.MeshStandardMaterial({ color: 0x3a9ae0, roughness: 0.2 })); ground.add(m); return m; });
+const ballG = new THREE.Mesh(new THREE.IcosahedronGeometry(0.2, 2), M(0xe0752d)); ground.add(ballG);
+
+/* =====================  per-frame  ===================== */
+const tmp = new THREE.Vector3();
+function tiltAt(t) {
+  const i = stageIndex(t), s = STAGES[i];
+  if (s.view !== 'ground') return 0;
+  const prevG = i > 0 && STAGES[i - 1].view === 'ground' ? STAGES[i - 1].tilt : (s.key === 'center' ? 0 : s.tilt * 0.6);
+  return lerp(prevG, s.tilt, smooth((t - s.start) / 2));
+}
+function updateGround(t) {
+  const s = stageAt(t), env = shoutEnv(t), tiltD = tiltAt(t), tilt = THREE.MathUtils.degToRad(tiltD);
+  slope.rotation.x = tilt;                     // ground rises toward -z (toward the edge)
+  const ptOn = (lx, lz) => tmp.set(lx, 0, lz).applyEuler(slope.rotation);
+  trees.forEach(tr => { tr.g.position.copy(ptOn(tr.lx, tr.lz)); tr.g.scale.setScalar(tr.s); });
+  // him: walks uphill (toward -z); on the cliff he hangs on
+  const climb = s.key === 'edge';
+  const walkZ = s.key === 'center' ? -(t - s.start) * 0.4 : s.key === 'uphill' ? -(t - s.start) * 0.25 : -0.4;
+  const p = ptOn(0, walkZ);
+  heroG.g.position.copy(p);
+  heroG.g.rotation.set(0, Math.PI, 0);
+  if (climb) {
+    heroG.g.position.add(new THREE.Vector3(0, -1.9, 0.12));
+    heroG.shL.rotation.set(0, 0, -2.9); heroG.shR.rotation.set(0, 0, 2.9);
+    const d = Math.sin(t * 3) * 0.25; heroG.hipL.rotation.x = d; heroG.hipR.rotation.x = -d;
+    heroG.mouth.scale.set(1 + 1.2 * env, 0.3 + 2.0 * env + 0.4, 0.45); heroG.head.rotation.x = -0.4;
+  } else {
+    walkPose(heroG, t, s.key === 'center' ? 6 : 3.5, env);
+    const lean = s.key === 'uphill' ? 0.25 : 0;
+    heroG.g.rotation.x = -lean;
+  }
+  // the stream runs toward +z (down the slope, toward the disk centre)
+  drops.forEach((d, i) => {
+    const k = ((i / DROP_N) + (t * (0.15 + tiltD / 180))) % 1;
+    d.position.copy(ptOn(1.6 + Math.sin(i) * 0.1, lerp(-25, 6, k))).add(new THREE.Vector3(0, 0.05, 0));
+    d.visible = tiltD > 5;
+  });
+  // a ball rolls away downhill
+  const ballK = tiltD > 5 ? ((t - s.start) * (0.5 + tiltD / 40)) % 12 : 0;
+  ballG.position.copy(ptOn(-1.4, -3 + ballK)).add(new THREE.Vector3(0, 0.2, 0));
+  ballG.rotation.x = ballK * 3;
+  // camera: always level with gravity
+  const hp = heroG.g.position;
+  if (climb) { camG.position.set(hp.x + 3.2, hp.y + 1.4, hp.z + 7.5); camG.lookAt(hp.x, hp.y + 2.4, hp.z - 2); }
+  else { camG.position.set(hp.x + 3.0, hp.y + 2.0, hp.z + 6.8); camG.lookAt(hp.x - 0.3, hp.y + 1.1 - tiltD * 0.02, hp.z - 4); }
+  camG.fov = climb ? 58 : 50; camG.updateProjectionMatrix();
+}
+function updateOrbit(t) {
+  const s = stageAt(t), env = shoutEnv(t);
+  // morph: sphere -> disk at the start, disk -> sphere at the collapse
+  let k = 0;   // 0 = flat, 1 = sphere
+  if (s.key === 'intro') k = 1 - smooth((t - s.start - 0.6) / 2.4);
+  if (s.key === 'collapse') k = smooth((t - s.start - 0.9) / 3.0);
+  if (s.key === 'fact') k = 1;
+  const pos = diskGeo.attributes.position, col = diskGeo.attributes.color;
+  const waterK = smooth((t - st('oceans') - 0.3) / 3) * (1 - (s.key === 'collapse' ? smooth((t - s.start) / 1) : 0)) * (s.key === 'fact' ? 0 : 1);
+  const lava = s.key === 'collapse' ? smooth((t - s.start - 2.5) / 2) : 0;
+  const cooled = s.key === 'fact';
+  const pastOceans = t >= st('oceans') && !cooled;
+  const drained = clamp(waterK);
+  for (let i = 0; i < NV; i++) {
+    const wob = k > 0 && k < 1 ? Math.sin(radius[i] * 30 + t * 8) * 0.15 * Math.sin(k * Math.PI) : 0;
+    pos.setXYZ(i, lerp(flatPos[i * 3], spherePos[i * 3], k), lerp(flatPos[i * 3 + 1], spherePos[i * 3 + 1], k) + wob, lerp(flatPos[i * 3 + 2], spherePos[i * 3 + 2], k));
+    let r = baseCol[i * 3], g = baseCol[i * 3 + 1], b = baseCol[i * 3 + 2];
+    if (pastOceans && isOcean[i] && radius[i] > 0.12) { const d = drained * smooth((radius[i] - 0.2) / 0.3); r = lerp(r, 0.78, d); g = lerp(g, 0.66, d); b = lerp(b, 0.45, d); }
+    if (lava > 0) { const n = (Math.sin(i * 12.9898) * 43758.5) % 1; r = lerp(r, 1.0, lava); g = lerp(g, 0.25 + 0.3 * Math.abs(n), lava); b = lerp(b, 0.05, lava); }
+    col.setXYZ(i, r, g, b);
+  }
+  pos.needsUpdate = true; col.needsUpdate = true; diskGeo.computeVertexNormals();
+  disk.material.emissiveIntensity = 0.6 * lava;
+  const flat = k < 0.02;
+  rim.visible = under.visible = flat;
+  // domes
+  waterDome.visible = flat && t >= st('oceans');
+  waterDome.scale.set(lerp(RD * 0.95, 6.5, drained), lerp(0.05, 1.6, drained), lerp(RD * 0.95, 6.5, drained));
+  const airK = smooth((t - st('air') - 0.3) / 2.5);
+  airDome.visible = flat && t < st('collapse');
+  airDome.scale.set(lerp(RD * 1.02, 9.5, airK), lerp(0.9, 4.2, airK), lerp(RD * 1.02, 9.5, airK));
+  airDome.material.opacity = s.key === 'air' ? 0.28 : 0.14;
+  // sun: edge-on, then lighting the whole face at once
+  let sunDir = new THREE.Vector3(-0.6, 0.7, 0.4).normalize();
+  if (s.key === 'sunrise') { const a = smooth((t - s.start - 0.4) / 3.2); sunDir = new THREE.Vector3(-Math.cos(a * 1.3), Math.sin(a * 1.3) * 0.98 + 0.02, 0.3).normalize(); }
+  sunO.position.copy(sunDir).multiplyScalar(60); sunSprite.position.copy(sunDir).multiplyScalar(500);
+  sunSprite.visible = s.key === 'sunrise';
+  // people
+  heroO.g.visible = flat && ['oceans', 'air', 'falloff', 'other', 'sunrise'].includes(s.key);
+  others.forEach(p => p.g.visible = false);
+  if (s.key === 'falloff' || s.key === 'other') {
+    // walk outward, over the rim, onto the underside
+    const a = s.key === 'falloff' ? smooth((t - s.start - 0.3) / 4.6) : 1;
+    const b = s.key === 'other' ? smooth((t - s.start) / 2.5) : 0;
+    const ang = 0.55;
+    const dir = new THREE.Vector3(Math.cos(ang), 0, Math.sin(ang));
+    if (a < 0.6) standOnDisk(heroO, lerp(0.7, 1, a / 0.6), ang);
+    else if (a < 1 || b === 0) {
+      const u = (a - 0.6) / 0.4;                                // around the rim: from top edge to bottom edge
+      const phi = u * Math.PI;
+      const c = dir.clone().multiplyScalar(RD).add(new THREE.Vector3(0, -THICK / 2, 0));
+      const n = dir.clone().multiplyScalar(Math.sin(phi)).add(new THREE.Vector3(0, Math.cos(phi), 0)).normalize();
+      heroO.g.position.copy(c).addScaledVector(n, THICK / 2);
+      heroO.g.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), n);
+    }
+    if (b > 0) standOnDisk(heroO, lerp(1, 0.75, b), ang, true);
+    walkPose(heroO, t, 5, env);
+    if (s.key === 'other') others.forEach((p, i) => { p.g.visible = true; standOnDisk(p, 0.6 + i * 0.08, ang - 0.25 + i * 0.22, true); walkPose(p, t + i, 4, 0); });
+  } else if (heroO.g.visible) { standOnDisk(heroO, 0.45, 0.55); walkPose(heroO, t, 0.001, env); heroO.shR.rotation.z = 2.4; }
+  // gravity arrows: point toward the middle of the disk, sideways near the edge
+  arrows.forEach((ar, i) => {
+    const u = (i + 1) / 10, ang = 0.55 + (i % 3 - 1) * 0.15;
+    const show = flat && (s.key === 'falloff' || s.key === 'intro' && t > s.start + 3.4);
+    ar.visible = show;
+    if (!show) return;
+    const r = u * RD, base = new THREE.Vector3(Math.cos(ang) * r, 1.8, Math.sin(ang) * r);
+    const inward = new THREE.Vector3(-Math.cos(ang), 0, -Math.sin(ang)), tl = THREE.MathUtils.degToRad(tiltDeg(u));
+    ar.position.copy(base); ar.setDirection(new THREE.Vector3(0, -Math.cos(tl), 0).addScaledVector(inward, Math.sin(tl)).normalize());
+  });
+  // camera per stage
+  const shake = s.key === 'collapse' ? 0.3 * Math.sin(Math.min(1, (t - s.start) / 4) * Math.PI) : 0;
+  let pos0 = [0, 30, 60], look = [0, -8, 0];
+  if (s.key === 'intro') { const kk = smooth((t - s.start - 0.6) / 2.4); pos0 = [0, lerp(8, 30, kk), lerp(30, 60, kk)]; look = [0, lerp(-6, -8, kk), 0]; }
+  if (s.key === 'oceans' || s.key === 'air') { pos0 = [-8, 22, 44]; look = [0, -6, 0]; }
+  if (s.key === 'falloff') { const c = new THREE.Vector3(Math.cos(0.55) * RD, 0, Math.sin(0.55) * RD); pos0 = [c.x - 9, 5, c.z + 12]; look = [c.x - 1, -3.2, c.z]; }
+  if (s.key === 'other') { const c = new THREE.Vector3(Math.cos(0.55) * RD * 0.8, -THICK, Math.sin(0.55) * RD * 0.8); pos0 = [c.x - 8, -7, c.z + 12]; look = [c.x, -1.5, c.z]; }
+  if (s.key === 'sunrise') { pos0 = [10, 26, 58]; look = [0, -8, 0]; }
+  if (s.key === 'collapse' || s.key === 'fact') { pos0 = [0, 18, 46]; look = [0, -6.5, 0]; }
+  camO.position.set(pos0[0] + Math.sin(t * 37) * shake, pos0[1] + Math.sin(t * 29) * shake, pos0[2]);
+  camO.lookAt(...look);
+  disk.rotation.y = rim.rotation.y = under.rotation.y = 0;
+}
+
+/* =====================  2D overlay  ===================== */
+const F = "system-ui,-apple-system,'Segoe UI',Roboto,Ubuntu,'Noto Sans','DejaVu Sans',sans-serif";
+function txt(s, x, y, size, { weight = 800, color = '#fff', stroke = true, align = 'center', alpha = 1, maxW = 980 } = {}) {
+  ctx.save(); ctx.globalAlpha = clamp(alpha);
+  ctx.font = `${weight} ${size}px ${F}`;
+  const w = ctx.measureText(s).width;
+  if (w > maxW) { size = size * maxW / w; ctx.font = `${weight} ${size}px ${F}`; }
+  ctx.textAlign = align; ctx.textBaseline = 'middle'; ctx.lineJoin = 'round';
+  if (stroke) { ctx.lineWidth = size * 0.17; ctx.strokeStyle = 'rgba(0,0,0,0.85)'; ctx.strokeText(s, x, y); }
+  ctx.fillStyle = color; ctx.fillText(s, x, y); ctx.restore();
+}
+const proj = new THREE.Vector3();
+function toScreen(v, c) { proj.copy(v).project(c); return proj.z > 1 ? null : [(proj.x + 1) / 2 * W, (1 - proj.y) / 2 * H]; }
+function marker(s, label, alpha, color = '#ffd23f') {
+  ctx.save(); ctx.globalAlpha = clamp(alpha); ctx.strokeStyle = color; ctx.lineWidth = 6;
+  ctx.beginPath(); ctx.arc(s[0], s[1], 16, 0, Math.PI * 2); ctx.stroke();
+  ctx.font = `900 46px ${F}`;
+  const w = ctx.measureText(label).width;
+  const dir = s[0] + 110 + w < W - 20 ? 1 : s[0] - 110 - w > 20 ? -1 : 0;
+  ctx.beginPath(); ctx.moveTo(s[0] + 14 * dir, s[1] - 16); ctx.lineTo(s[0] + 90 * dir, s[1] - 90); ctx.stroke();
+  ctx.restore();
+  if (dir) txt(label, s[0] + 100 * dir, s[1] - 112, 46, { weight: 900, color, alpha, align: dir > 0 ? 'left' : 'right' });
+  else txt(label, clamp(s[0], w / 2 + 20, W - w / 2 - 20), s[1] - 116, 46, { weight: 900, color, alpha });
+}
+function bubble(text, x, y, alpha) {
+  ctx.save(); ctx.globalAlpha = clamp(alpha); ctx.font = `800 40px ${F}`;
+  const w = ctx.measureText(text).width + 44, h = 70, bx = clamp(x - w / 2, 40, W - 24 - w), by = y - h - 34, tx = clamp(x, bx + 30, bx + w - 30);
+  ctx.fillStyle = '#fff'; ctx.strokeStyle = '#111'; ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.roundRect(bx, by, w, h, 22); ctx.fill(); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(tx - 14, by + h - 2); ctx.lineTo(clamp(x, bx, bx + w), y - 6); ctx.lineTo(tx + 14, by + h - 2); ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.fillRect(tx - 12, by + h - 8, 24, 8);
+  ctx.fillStyle = '#111'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(text, bx + w / 2, by + h / 2 + 1);
+  ctx.restore();
+}
+// mini-map: where on the disk he is + which way gravity pulls
+function minimap(u, tiltD, alpha) {
+  const cx = 150, cy = 520, R = 95;
+  ctx.save(); ctx.globalAlpha = alpha;
+  ctx.fillStyle = 'rgba(0,0,0,0.45)'; ctx.beginPath(); ctx.arc(cx, cy, R + 16, 0, 7); ctx.fill();
+  ctx.fillStyle = '#2a6fb0'; ctx.beginPath(); ctx.arc(cx, cy, R, 0, 7); ctx.fill();
+  ctx.strokeStyle = '#f4f7fb'; ctx.lineWidth = 8; ctx.beginPath(); ctx.arc(cx, cy, R - 4, 0, 7); ctx.stroke();
+  ctx.fillStyle = '#ff3b3b'; ctx.beginPath(); ctx.arc(cx + u * (R - 8), cy, 10, 0, 7); ctx.fill();
+  ctx.restore();
+  txt('you', cx + u * (R - 8), cy - 30, 26, { weight: 800, alpha });
+  // gravity compass
+  const gy = cy + R + 90;
+  ctx.save(); ctx.globalAlpha = alpha; ctx.translate(cx, gy);
+  ctx.strokeStyle = '#c9c1ae'; ctx.lineWidth = 8; ctx.beginPath();
+  const a = THREE.MathUtils.degToRad(tiltD); ctx.moveTo(-60 * Math.cos(a), 60 * Math.sin(a) * -1 + 30); ctx.lineTo(60 * Math.cos(a), 60 * Math.sin(a) + 30); ctx.stroke();
+  ctx.strokeStyle = '#ffd23f'; ctx.lineWidth = 6; ctx.beginPath(); ctx.moveTo(0, -40); ctx.lineTo(0, 20); ctx.stroke();
+  ctx.fillStyle = '#ffd23f'; ctx.beginPath(); ctx.moveTo(-12, 12); ctx.lineTo(12, 12); ctx.lineTo(0, 30); ctx.fill();
+  ctx.restore();
+  txt('gravity', cx, gy + 72, 24, { weight: 800, alpha, color: '#ffd23f' });
+}
+const hp = new THREE.Vector3();
+function drawHUD(t) {
+  ctx.drawImage(renderer.domElement, 0, 0, W, H);
+  if (t >= T_FLASH) {
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H);
+    const a1 = smooth((t - T_MORAL) / 0.35), a2 = smooth((t - T_MORAL - 0.45) / 0.35);
+    txt('Moral of the story:', W / 2, 880 - (1 - a1) * 20, 64, { weight: 600, color: '#111', stroke: false, alpha: a1 });
+    txt('the Earth is round, bro.', W / 2, 990 - (1 - a2) * 20, 86, { weight: 900, color: '#111', stroke: false, alpha: a2 });
+    return;
+  }
+  const s = stageAt(t), showA = smooth((t - s.start - 0.5) / 0.3);
+  if (s.view === 'ground') {
+    minimap(s.where, tiltAt(t), smooth((t - s.start) / 0.3));
+    const say = { center: 'this is fine', uphill: 'why is everything uphill??', edge: 'HELP' }[s.key];
+    const age = t - s.start - 2.2;
+    if (say && age > 0 && age < 1.8) { heroG.head.getWorldPosition(hp); hp.y += 0.45; const p = toScreen(hp, camG); if (p) bubble(say, p[0], p[1], 1 - smooth((age - 1.6) / 0.2)); }
+    if (s.key === 'uphill') { trees[2].g.getWorldPosition(hp); hp.y += 3; const p = toScreen(hp, camG); if (p) marker(p, 'trees grow "tilted"', showA, '#80ed99'); }
+  } else {
+    if (s.key === 'oceans') { const p = toScreen(hp.set(0, 1.6, 0), camO); if (p) marker(p, 'all the oceans', showA, '#7fc4ff'); }
+    if (s.key === 'air') { const p = toScreen(hp.set(RD * 0.85, 0.3, 4), camO); if (p) marker(p, 'no air here', showA, '#ff6b6b'); }
+    if (s.key === 'falloff' && t > s.start + 1) { const p = toScreen(heroO.head.getWorldPosition(hp), camO); if (p) marker(p, 'him (not to scale)', showA); }
+    if (s.key === 'other') { const p = toScreen(heroO.head.getWorldPosition(hp), camO); if (p) marker(p, 'him (upside down?)', showA); }
+    if (s.key === 'intro' && t > s.start + 3.6) { const p = toScreen(hp.set(RD * 0.5, 2, 4), camO); if (p) marker(p, 'gravity', smooth((t - s.start - 3.6) / 0.3)); }
+  }
+  // title
+  txt('What if the Earth', W / 2, 190, 66, { weight: 800 });
+  txt('was flat?', W / 2, 268, 66, { weight: 800 });
+  // BOMBOCLAT
+  const sh = shoutAt(t);
+  if (sh) {
+    const age = t - sh.t, len = shoutLen(sh), pop = 1 + 0.35 * Math.max(0, 1 - age / 0.12), fade = 1 - smooth((age - (len - 0.25)) / 0.25);
+    const big = sh.key === 'collapse';
+    ctx.save(); ctx.translate(W / 2 + Math.sin(t * 61) * (big ? 12 : 4), 1065); ctx.rotate((sh.i % 2 ? 1 : -1) * 0.05);
+    txt('BOMBOCLAT!', 0, 0, (big ? 140 : 96) * pop, { weight: 900, color: big ? '#ff3b3b' : '#ffd23f', alpha: fade, maxW: 940 * pop });
+    ctx.restore();
+  }
+  // captions
+  const a = smooth((t - s.start) / 0.18), off = (1 - a) * 22;
+  txt(s.top, W / 2, 1190 + off, 56, { weight: 700, color: '#eee', alpha: a });
+  const bigCol = { intro: '#ffd23f', center: '#80ed99', collapse: '#ff5a3b', fact: '#7df9ff', falloff: '#ff6b6b' }[s.key] ?? '#ffd23f';
+  txt(s.big, W / 2, 1300 + off, s.big.length > 16 ? 100 : 124, { weight: 900, color: bigCol, alpha: a });
+  s.label.split('\n').forEach((line, i) => txt(line, W / 2, 1412 + i * 64 + off, 52, { weight: 700, alpha: a }));
+  // cuts between views
+  for (let i = 1; i < STAGES.length; i++) if (STAGES[i].view !== STAGES[i - 1].view || STAGES[i].key === 'other') {
+    const t0 = STAGES[i].start;
+    if (t > t0 - 0.25 && t < t0) { ctx.fillStyle = `rgba(0,0,0,${smooth((t - t0 + 0.25) / 0.25)})`; ctx.fillRect(0, 0, W, H); }
+    if (t >= t0 && t < t0 + 0.35) { ctx.fillStyle = `rgba(0,0,0,${1 - smooth((t - t0) / 0.35)})`; ctx.fillRect(0, 0, W, H); }
+  }
+  if (t > T_FLASH - 0.5) { ctx.fillStyle = `rgba(255,255,255,${smooth((t - T_FLASH + 0.5) / 0.5)})`; ctx.fillRect(0, 0, W, H); }
+}
+
+/* =====================  audio  ===================== */
+function noiseBuf(ac, sec, brown) {
+  const n = Math.floor(ac.sampleRate * sec), b = ac.createBuffer(1, n, ac.sampleRate), d = b.getChannelData(0);
+  const r = rng(brown ? 3 : 4); let last = 0;
+  for (let i = 0; i < n; i++) { const w = r() * 2 - 1; if (brown) { last = (last + 0.02 * w) / 1.02; d[i] = last * 3.5; } else d[i] = w; }
+  return b;
+}
+function curve(k) { const n = 2049, c = new Float32Array(n); for (let i = 0; i < n; i++) { const x = i * 2 / (n - 1) - 1; c[i] = (1 + k) * x / (1 + k * Math.abs(x)); } return c; }
+function buildAudio(ac, T0, dests, buf = SHOUT_BUF) {
+  const at = s => T0 + Math.max(0, s);
+  const r = rng(2024);
+  const comp = ac.createDynamicsCompressor();
+  comp.threshold.value = -14; comp.knee.value = 8; comp.ratio.value = 10; comp.attack.value = 0.002; comp.release.value = 0.25;
+  const master = ac.createGain(); master.gain.value = 0.85; comp.connect(master); dests.forEach(d => master.connect(d));
+  const white = noiseBuf(ac, 3, false), brown = noiseBuf(ac, 4, true);
+  const src = (b, loop) => { const s = ac.createBufferSource(); s.buffer = b; s.loop = !!loop; return s; };
+  const biq = (type, f, q = 1) => { const b = ac.createBiquadFilter(); b.type = type; b.frequency.value = f; b.Q.value = q; return b; };
+  const gain = v => { const g = ac.createGain(); g.gain.value = v; return g; };
+  const env = (g, time, peak, atk, rel) => { g.gain.setValueAtTime(0.0001, time); g.gain.exponentialRampToValueAtTime(peak, time + atk); g.gain.exponentialRampToValueAtTime(0.0001, time + atk + rel); };
+  const noiseShot = (time, dur, type, f, q, peak, atk = 0.01) => { const n = src(white, true), fl = biq(type, f, q), g = gain(0.0001); env(g, time, peak, Math.min(atk, dur / 2), dur); n.connect(fl); fl.connect(g); g.connect(comp); n.start(time, (time * 7.3) % 2); n.stop(time + atk + dur + 0.1); return fl; };
+  const tone = (time, f, dur, peak, type = 'sine', f1 = null) => { const o = ac.createOscillator(), g = gain(0.0001); o.type = type; o.frequency.setValueAtTime(f, time); if (f1) o.frequency.exponentialRampToValueAtTime(f1, time + dur); env(g, time, peak, 0.01, dur); o.connect(g); g.connect(comp); o.start(time); o.stop(time + dur + 0.05); };
+  const thump = (time, amt, f0 = 95, f1 = 30, d = 0.45) => { const o = ac.createOscillator(), g = gain(0.0001); o.frequency.setValueAtTime(f0, time); o.frequency.exponentialRampToValueAtTime(f1, time + d * 0.7); env(g, time, amt, 0.01, d); o.connect(g); g.connect(comp); o.start(time); o.stop(time + d + 0.05); };
+  const boom = (time, size) => {
+    const n = src(white, true), lp = biq('lowpass', 3000), sh = ac.createWaveShaper(), g = gain(0.0001);
+    sh.curve = curve(30); lp.frequency.setValueAtTime(3000, time); lp.frequency.exponentialRampToValueAtTime(50, time + 1.4 * size);
+    env(g, time, 1.8 * size, 0.01, 2.6 * size); n.connect(lp); lp.connect(sh); sh.connect(g); g.connect(comp); n.start(time); n.stop(time + 2.8 * size + 0.1);
+    thump(time, 1.4 * size, 110, 22, 2.4 * size);
+  };
+  for (const sh of SHOUTS) { if (!buf) break; const s = src(buf); s.playbackRate.value = sh.rate; const g = gain(sh.key === 'collapse' ? 1.3 : 0.9); s.connect(g); g.connect(comp); s.start(at(sh.t)); }
+  // intro: squish!
+  tone(at(st('intro') + 0.6), 420, 2.4, 0.12, 'square', 90); noiseShot(at(st('intro') + 2.6), 0.4, 'lowpass', 500, 0.7, 0.4); thump(at(st('intro') + 2.9), 0.6, 120, 50, 0.3);
+  // space hum on orbit shots
+  { const g = gain(0.035); for (const f of [110, 164.8]) { const o = ac.createOscillator(); o.type = 'triangle'; o.frequency.value = f; o.connect(g); o.start(at(0)); o.stop(at(T_FLASH)); } g.connect(comp);
+    for (const s of STAGES) g.gain.setTargetAtTime(s.view === 'orbit' ? 0.035 : 0, at(s.start), 0.2); }
+  // ground: birds, footsteps, wind rising toward the edge
+  for (const k of ['center', 'uphill', 'edge']) {
+    const s = stage(k);
+    { const n = src(white, true), bp = biq('bandpass', 400, 0.6), g = gain(0); n.connect(bp); bp.connect(g); g.connect(comp); g.gain.setTargetAtTime(k === 'edge' ? 0.35 : 0.05, at(s.start), 0.3); g.gain.setTargetAtTime(0, at(s.start + s.dur - 0.2), 0.05); n.start(at(s.start)); n.stop(at(s.start + s.dur)); }
+    if (k !== 'edge') for (let tt = 0.2; tt < s.dur - 0.3; tt += k === 'center' ? 0.52 : 0.9) { noiseShot(at(s.start + tt), 0.05, 'lowpass', 500, 0.7, 0.15); }
+    for (let i = 0; i < 3; i++) { const tt = at(s.start + 0.4 + i * 1.3 + r() * 0.3); tone(tt, 2600, 0.12, 0.03, 'triangle', 1900); }
+  }
+  // huffing up the hill
+  for (let i = 0; i < 4; i++) noiseShot(at(st('uphill') + 0.8 + i * 1.0), 0.35, 'bandpass', 1500, 1.5, 0.12, 0.15);
+  // the oceans sloshing to the middle
+  { const n = src(brown, true), lp = biq('lowpass', 600), g = gain(0); n.connect(lp); lp.connect(g); g.connect(comp);
+    g.gain.setTargetAtTime(0.5, at(st('oceans') + 0.3), 0.6); g.gain.setTargetAtTime(0.1, at(st('oceans') + 3.5), 0.6); g.gain.setTargetAtTime(0, at(st('edge')), 0.1);
+    n.start(at(0)); n.stop(at(st('edge') + 0.2)); }
+  { const fl = noiseShot(at(st('air') + 0.3), 3, 'bandpass', 300, 0.7, 0.3, 1); fl.frequency.exponentialRampToValueAtTime(1500, at(st('air') + 2.5)); }
+  // walking around the rim
+  for (let tt = 0.5; tt < stage('falloff').dur + stage('other').dur - 0.5; tt += 0.42) noiseShot(at(st('falloff') + tt), 0.05, 'lowpass', 600, 0.7, 0.12);
+  tone(at(st('other') + 0.2), 300, 0.5, 0.08, 'square', 600);
+  // sunrise everywhere: a little "ta-daa"
+  for (const [k, f] of [[0.6, 523], [0.9, 659], [1.2, 784], [1.5, 1047]]) tone(at(st('sunrise') + k), f, 0.9, 0.06, 'triangle');
+  // collapse: rumble, crunch, boom
+  { const n = src(brown, true), lp = biq('lowpass', 120), g = gain(0.0001); n.connect(lp); lp.connect(g); g.connect(comp);
+    g.gain.setValueAtTime(0.0001, at(st('collapse') + 0.5)); g.gain.exponentialRampToValueAtTime(1.1, at(st('collapse') + 2.5)); g.gain.exponentialRampToValueAtTime(0.0001, at(st('fact') + 0.5));
+    n.start(at(st('collapse'))); n.stop(at(st('fact') + 0.6)); }
+  for (let i = 0; i < 30; i++) noiseShot(at(st('collapse') + 0.9 + r() * 3), 0.04, 'highpass', 1200, 0.7, 0.15 + r() * 0.2);
+  boom(at(st('collapse') + 3.9), 1.3);
+  for (const [k, f] of [[0.6, 659], [1.1, 784], [1.6, 988]]) tone(at(st('fact') + k), f, 1.2, 0.05);
+  master.gain.setValueAtTime(0.85, at(T_FLASH - 0.01)); master.gain.setValueAtTime(0, at(T_FLASH)); master.gain.setValueAtTime(0.85, at(T_MORAL + 0.3));
+  for (const f of [880, 1320]) tone(at(T_MORAL + 0.35), f, 1.8, 0.25);
+}
+
+/* =====================  playback / recording  ===================== */
+const statusEl = document.getElementById('status');
+const playBtn = document.getElementById('play'), recBtn = document.getElementById('rec');
+const FIXED_T = params.has('t') ? parseFloat(params.get('t')) : null;
+if (params.has('clean')) document.body.classList.add('clean');
+let ac = null, T0 = 0, mode = null, rec = null, chunks = [], mime = '';
+async function start(record) {
+  if (mode) return;
+  playBtn.disabled = recBtn.disabled = true;
+  await shoutReady;
+  ac = new AudioContext({ sampleRate: 48000 }); await ac.resume();
+  const dests = [ac.destination]; let streamDest = null;
+  if (record) { streamDest = ac.createMediaStreamDestination(); dests.push(streamDest); }
+  T0 = ac.currentTime + 0.4; buildAudio(ac, T0, dests);
+  if (record) {
+    const vs = out.captureStream(30);
+    const stream = new MediaStream([...vs.getVideoTracks(), ...streamDest.stream.getAudioTracks()]);
+    mime = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm', 'video/mp4'].find(m => window.MediaRecorder && MediaRecorder.isTypeSupported(m)) || '';
+    rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 16e6, audioBitsPerSecond: 192000 });
+    chunks = []; rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+    rec.onstop = () => { const name = `flat_earth.${mime.includes('mp4') ? 'mp4' : 'webm'}`; const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(chunks, { type: mime })); a.download = name; a.click(); statusEl.textContent = `saved ${name}`; };
+    rec.start(250);
+  }
+  mode = record ? 'rec' : 'play';
+}
+function finish() { if (rec && rec.state !== 'inactive') rec.stop(); rec = null; mode = null; ac.close(); ac = null; playBtn.disabled = recBtn.disabled = false; }
+playBtn.onclick = () => start(false); recBtn.onclick = () => start(true);
+function frame(t) {
+  if (stageAt(t).view === 'ground') { updateGround(t); renderer.render(ground, camG); }
+  else { updateOrbit(t); renderer.render(orbit, camO); }
+  drawHUD(t);
+}
+function loop() {
+  requestAnimationFrame(loop);
+  const t = Math.max(0, FIXED_T ?? (mode && ac ? ac.currentTime - T0 : 0));
+  frame(t);
+  if (mode) { statusEl.textContent = `${mode === 'rec' ? '● REC' : '▶'} ${t.toFixed(1)} / ${DUR.toFixed(1)}s`; if (t > DUR + 0.2) finish(); }
+}
+loop();
+window.__louder = { buildAudio, DUR, frame, shoutReady, STAGES };
+</script>
+</body>
+</html>
