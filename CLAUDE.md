@@ -20,6 +20,8 @@ python3 src/build.py <slug> "What if ...?"          # -> pages/<slug>.html
 tools/venv/bin/python tools/stills.py pages/<slug>.html /some/dir 1.2 3.0 5.6 ...   # PNGs + sheet.png
 tools/venv/bin/python tools/render.py pages/<slug>.html ~/Videos/goofy/<slug>.mp4    # ~40 s on the PC
 ```
+Full renders can also run on GitHub Actions (~8 min, faster than the Pi's ~20): push `pages/` + `src/`, then `gh workflow run render.yml -f slug=<slug>`; it renders, QAs, uploads `grid.png` as an artifact and commits `videos/<slug>.mp4` to main (`-f commit=false` or `-f seconds=3` for tests). `git pull` afterwards.
+
 Always look at `sheet.png` before rendering. Stage `env` fields: `sky` (day/dusk/grey/night/dark), `ground`, `trees`, `cam` ('sky'|'level'|'low'|'wide'|'high' or `[[pos],[look]]`), `sea`, `beachZ`/`bedY`, `fog`, `hero`/`friend` ({pos, ry, pose, head, arms, vis}), `sp` for space stages. `env` may be a function `(ls, t) => ({...})`.
 
 The older hand-built videos (`sun_off`) use `sunoff_*` files and `build_sunoff.py`.
