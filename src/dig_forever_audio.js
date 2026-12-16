@@ -1,0 +1,11 @@
+  birds(0.2, st('go')); pad(0.1, 4.2, [262, 330, 392]);
+  slam(T_EVENT); for (let x = st('go') + 1.2; x < st('kola') - 0.3; x += 0.32) thump(at(x), 0.18, 300, 120, 0.12);
+  hum(st('kola'), st('hot'), 0.12, 200); ticks(st('kola') + 0.5, st('kola') + 3.5, 0.18, 900, 0.02);
+  hum(st('hot'), st('crust'), 0.2, 300); sadBone(st('hot') + 2.6);
+  hum(st('crust'), st('time'), 0.22, 110);
+  for (const k of ['crust', 'press', 'mantle', 'outer', 'inner', 'centre']) tone(at(st(k) + 0.3), 180, 1.4, 0.06, 'sawtooth', 90);
+  for (let i = 0; i < 4; i++) thump(at(st('press') + 0.8 + i * 0.5), 0.5, 80, 40, 0.25);
+  sparkle(st('centre') + 1.6);
+  for (let x = st('time') + 0.3; x < st('other') - 0.3; x += 0.32) thump(at(x), 0.18, 300, 120, 0.1);
+  splash(st('other') + 0.3); splash(st('other') + 0.8); waves(st('other'), st('end'), 0.12);
+  crickets(st('end'), T_FLASH - 0.4); pad(st('end') + 0.1, 4.2, [262, 330, 392]);
