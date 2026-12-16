@@ -1,0 +1,11 @@
+  hum(0.1, st('melt'), 0.1, 200); pad(0.1, 4.2, [262, 330, 392]);
+  slam(T_EVENT); for (let x = T_EVENT + 0.3; x < st('rise') - 0.3; x += 0.13) noiseShot(at(x), 0.08, 'bandpass', 900 + r() * 800, 1, 0.04, 0.005);
+  waves(st('rise'), st('tall'), 0.2); hum(st('tall'), st('float'), 0.18, 100); sadBone(st('tall') + 2.6);
+  for (let i = 0; i < 3; i++) tone(at(st('float') + 0.6 + i * 1.0), 1800, 0.08, 0.04, 'sine'); sparkle(st('float') + 3.4);
+  wind(st('land'), st('cities'), 0.14, 400);
+  waves(st('cities'), st('time'), 0.24); for (let i = 0; i < 4; i++) splash(st('cities') + 1.0 + i * 0.7);
+  sadBone(st('berlin') + 2.6);
+  ticks(st('time') + 0.2, st('time') + 3.6, 0.2, 1100, 0.03);
+  waves(st('salt'), st('day'), 0.14); hum(st('day'), st('bears'), 0.18);
+  waves(st('bears'), st('end'), 0.12); sadBone(st('bears') + 2.4);
+  waves(st('end'), T_FLASH - 0.3, 0.1); crickets(st('end'), T_FLASH - 0.4); pad(st('end') + 0.1, 4.2, [262, 330, 392]);
