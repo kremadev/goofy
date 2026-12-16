@@ -1,0 +1,12 @@
+  pad(0.1, 4.2, [220, 277, 330], 0.03); hum(0.1, st('close'), 0.08, 200);
+  slam(T_EVENT); hum(st('close') + 1, st('size'), 0.15, 120);
+  crickets(st('size'), st('tides'), 0.025); sparkle(st('bright') + 0.5);
+  hum(st('tides'), st('coast'), 0.18, 160);
+  waves(st('coast'), st('month'), 0.2); for (let i = 0; i < 3; i++) splash(st('coast') + 1.5 + i * 0.8);
+  ticks(st('month') + 0.3, st('month') + 4.0, 0.3, 1200, 0.03);
+  sadBone(st('eclipse') + 2.6);
+  for (let i = 0; i < 5; i++) thump(at(st('ground') + 0.5 + i * 0.7), 0.6, 70, 35, 0.3);
+  hum(st('roche'), st('wolves'), 0.2, 100); tone(at(st('roche') + 2.8), 523, 0.4, 0.06, 'triangle'); tone(at(st('roche') + 3.1), 659, 0.7, 0.06, 'triangle');
+  tone(at(st('wolves') + 0.5), 400, 2.0, 0.07, 'sine', 700); crickets(st('wolves'), st('surf'), 0.02);
+  waves(st('surf'), st('end'), 0.16); boing(st('surf') + 2.9, 330);
+  crickets(st('end'), T_FLASH - 0.4); pad(st('end') + 0.1, 4.2, [220, 277, 330]);
