@@ -1,0 +1,77 @@
+name: render
+
+on:
+  workflow_dispatch:
+    inputs:
+      slug:
+        description: "Page slug (pages/<slug>.html)"
+        required: true
+      seconds:
+        description: "Render only the first N seconds (test). Empty = full video"
+        required: false
+        default: ""
+      commit:
+        description: "Commit the MP4 to videos/ and push"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: render-${{ inputs.slug }}
+  cancel-in-progress: false
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GOOFY_CHROMIUM: ""
+      GOOFY_ANGLE: swiftshader
+      GOOFY_THREE: ${{ github.workspace }}/.three/node_modules/three/build/three.module.js
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install -q playwright pillow
+          python -m playwright install --with-deps chromium
+          mkdir -p .three && npm install --prefix .three --silent three@0.160.0
+
+      - name: Render
+        run: |
+          mkdir -p out
+          ARGS=""
+          if [ -n "${{ inputs.seconds }}" ]; then ARGS="--seconds ${{ inputs.seconds }}"; fi
+          python tools/render.py "pages/${{ inputs.slug }}.html" "out/${{ inputs.slug }}.mp4" --workers "$(nproc)" $ARGS
+
+      - name: QA
+        run: |
+          f="out/${{ inputs.slug }}.mp4"
+          ffprobe -v error -show_entries format=duration -of csv=p=0 "$f"
+          ffmpeg -hide_banner -i "$f" -af volumedetect -vn -f null - 2>&1 | grep -E "mean_volume|max_volume"
+          ffmpeg -v error -y -i "$f" -vf "fps=1/4,scale=216:384,tile=8x2" -frames:v 1 out/grid.png
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.slug }}
+          path: |
+            out/*.mp4
+            out/grid.png
+
+      - name: Commit video
+        if: ${{ inputs.commit && inputs.seconds == '' }}
+        run: |
+          cp "out/${{ inputs.slug }}.mp4" videos/
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git add "videos/${{ inputs.slug }}.mp4"
+          git commit -m "Render ${{ inputs.slug }}" || exit 0
+          for i in 1 2 3 4; do git pull --rebase -q && git push && break; sleep $((i*5)); done

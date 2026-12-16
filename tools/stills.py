@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """stills.py page.html out_dir t1 t2 ...  -> PNG per time + contact sheet. Uses system chromium."""
-import sys, pathlib, base64, http.server, threading, functools
+import sys, os, pathlib, base64, http.server, threading, functools
 from playwright.sync_api import sync_playwright
 from PIL import Image
-THREE = pathlib.Path('/home/ggbean/Videos/tiktok/tools/node_modules/three/build/three.module.js')
+# Overridable for CI: GOOFY_THREE, GOOFY_CHROMIUM ('' = Playwright's bundled browser), GOOFY_ANGLE (gl | swiftshader)
+THREE = pathlib.Path(os.environ.get('GOOFY_THREE') or pathlib.Path.home()/'Videos/tiktok/tools/node_modules/three/build/three.module.js')
+CHROMIUM = os.environ.get('GOOFY_CHROMIUM', '/usr/bin/chromium') or None
+ANGLE = os.environ.get('GOOFY_ANGLE', 'gl')
 def launch(p):
-    return p.chromium.launch(executable_path='/usr/bin/chromium', headless=True,
-        args=['--use-gl=angle','--use-angle=gl','--enable-gpu-rasterization','--ignore-gpu-blocklist','--enable-unsafe-swiftshader','--autoplay-policy=no-user-gesture-required'])
+    return p.chromium.launch(executable_path=CHROMIUM, headless=True,
+        args=['--use-gl=angle',f'--use-angle={ANGLE}','--enable-gpu-rasterization','--ignore-gpu-blocklist','--enable-unsafe-swiftshader','--autoplay-policy=no-user-gesture-required'])
 def route(page):
     page.route('**/three.module.js', lambda r: r.fulfill(path=str(THREE), content_type='text/javascript'))
 if __name__ == '__main__':
