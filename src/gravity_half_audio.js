@@ -1,0 +1,12 @@
+  birds(0.2, st('half')); pad(0.1, 4.2, [262, 330, 392]);
+  slam(T_EVENT); boing(T_EVENT + 0.3, 200); boing(T_EVENT + 0.6, 260);
+  ticks(st('weight') + 0.5, st('weight') + 2.0, 0.1, 1300, 0.03); sparkle(st('weight') + 2.2);
+  boing(st('jump') + 0.6, 180); boing(st('jump') + 2.4, 220); boing(st('hang') + 0.3, 150); tone(at(st('hang') + 1.2), 600, 2.0, 0.03, 'sine', 900);
+  boing(st('dunk') + 1.0, 200); thump(at(st('dunk') + 2.3), 0.3, 200, 100, 0.2); sparkle(st('dunk') + 2.4);
+  tone(at(st('fall') + 0.8), 1200, 2.4, 0.04, 'sine', 300); thump(at(st('fall') + 3.5), 0.4, 120, 50, 0.4);
+  wind(st('air'), st('boil'), 0.12, 400);
+  for (let x = st('boil') + 0.3; x < st('moon') - 0.3; x += 0.12) noiseShot(at(x), 0.05, 'bandpass', 1800, 1, 0.025, 0.004);
+  hum(st('moon'), st('lost'), 0.18, 130); sadBone(st('moon') + 2.6);
+  for (let i = 0; i < 6; i++) tone(at(st('gps') + 0.8 + i * 0.4), 1600 - i * 150, 0.15, 0.04, 'square');
+  tone(at(st('lost') + 0.5), 700, 0.2, 0.05, 'sine'); tone(at(st('lost') + 0.75), 500, 0.3, 0.05, 'sine');
+  crickets(st('end'), T_FLASH - 0.4); for (let x = st('end') + 0.4; x < T_FLASH - 0.5; x += 1.1) boing(x, 240);
