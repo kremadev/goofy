@@ -7,6 +7,7 @@
 - Posting is pre-approved: TikTok + YouTube Shorts only (not Instagram), no caption confirmation needed.
 - Every video: >= 60 s (target ~62 s), 1080x1920, 30 fps, **"BOMBOCLAT!" shout** 3 times (early big event rate 1.0, mid ~1.15, slow-mo end 0.62), 13 stages of ~4.4 s, moral card at the end.
 - **Physics must be real.** Check every number in Python first, hedge the fuzzy ones ("about", "~", "could").
+- **Before every batch**, pull Metricool analytics (TikTok `TKPO02,05,07,08,10`; YouTube `YTVP*` may lag) and make the batch like the winners. As of 2026-12-17 the winners are "one basic piece of physics breaks/disappears and the guys live the chaos" (friction 4.6k, thick air 4.1k views); stat-heavy ones (rain, flush, oceans) flopped.
 - Post cadence: about 2-3 videos a day, spread out. Do not dump many at the same minute unless Kerem asks.
 
 ## Make a video (generic kit, fastest path)

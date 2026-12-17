@@ -7,15 +7,15 @@ Skips everything in README §9.
 |---|---|---|---|---|
 | 1 | sun_off | the Sun turned off | light delay 499 s, geothermal 0.03%, ~35 K | posted |
 | 2 | oceans_drained | the oceans drained | 1.33e9 km³, mean depth 3.7 km, Challenger Deep ~10.9 km | posted |
-| 3 | (built as #6) sneeze_space | you sneezed in space | no air, no sound; droplets keep moving, Newton 3rd law recoil | scheduled 12-16 21:00 |
-| 4 | rain_year | it rained for a whole year | ~990 mm/yr global mean; 1 yr at 10 mm/h = ~87 m | scheduled 12-15 22:00 |
-| 5 | earth_double | Earth was twice as big | g ∝ R at same density = 2g; mass ×8 | scheduled 12-16 12:00 |
-| 6 | mass_flush | everyone flushed at once | ~8e9 people × ~6 L ≈ 4.8e10 L = ~19,000 Olympic pools | scheduled 12-16 18:00 |
-| 7 | light_50kmh | the speed of light was 50 km/h | 299,792 km/s vs 13.9 m/s; Sun 8 min → ~340,000 yr | |
-| 8 | dig_forever | you dug straight down forever | crust 35 km, core 6,371 km, T up to ~5,200 °C | |
-| 9 | no_air_5s | Earth had no atmosphere for 5 s | pressure 101 kPa; ears/lungs; water boils ~ at 0.6 kPa | |
-| 10 | mars_day | you lived on Mars for a day | 24 h 37 min sol; 0.38 g; 0.6% pressure; −63 °C avg | |
-| 11 | moon_double | the Moon was twice as close | tides ∝ 1/r³ = 8× | |
+| 3 | (built as #6) sneeze_space | you sneezed in space | no air, no sound; droplets keep moving, Newton 3rd law recoil | posted |
+| 4 | rain_year | it rained for a whole year | ~990 mm/yr global mean; 1 yr at 10 mm/h = ~87 m | posted |
+| 5 | earth_double | Earth was twice as big | g ∝ R at same density = 2g; mass ×8 | posted |
+| 6 | mass_flush | everyone flushed at once | ~8e9 people × ~6 L ≈ 4.8e10 L = ~19,000 Olympic pools | posted |
+| 7 | light_50kmh | the speed of light was 50 km/h | 299,792 km/s vs 13.9 m/s; Sun 8 min → ~340,000 yr | scheduled 12-18 12:52 |
+| 8 | dig_forever | you dug straight down forever | crust 35 km, core 6,371 km, T up to ~5,200 °C | posted |
+| 9 | no_air_5s | Earth had no atmosphere for 5 s | pressure 101 kPa; ears/lungs; water boils ~ at 0.6 kPa | scheduled 12-19 17:41 |
+| 10 | mars_day | you lived on Mars for a day | 24 h 37 min sol; 0.38 g; 0.6% pressure; −63 °C avg | scheduled 12-17 21:04 |
+| 11 | moon_double | the Moon was twice as close | tides ∝ 1/r³ = 8× | scheduled 12-17 12:21 |
 | 12 | no_sleep | nobody ever slept again | humans ~7-9 h; 11 days record | |
 | 13 | water_gone | water disappeared for 1 s | body ~60% water, mass 7e... | |
 | 14 | sun_double | the Sun was twice as big | luminosity ∝ R²T⁴ | |
@@ -57,3 +57,9 @@ Skips everything in README §9.
 | 50 | earth_hollow | Earth was hollow | - | |
 
 Rows 12+ are placeholders until their physics is checked; anything that can't be made physically honest gets swapped for a better idea.
+
+## Batch 2026-12-16 (extra, not in the numbered list)
+gravity_half 12-18 21:27, all_ice_melted 12-18 18:09, everyone_scream 12-17 17:38, space_elevator 12-19 20:43, big_ant 12-19 13:16 (all scheduled)
+
+## Batch 2026-12-17 ("something basic breaks", modelled on friction/thick air winners)
+gravity_flip 12-20 12:34, time_freeze 12-20 17:52, earth_stops_orbit 12-20 20:47, thin_air 12-21 12:58, earth_spin_fast 12-21 18:13, no_trees 12-21 21:22, earth_spin_reverse 12-22 13:07, no_magnetic_field 12-22 18:26, no_clouds 12-22 21:11, no_surface_tension 12-23 17:44 (all scheduled)
