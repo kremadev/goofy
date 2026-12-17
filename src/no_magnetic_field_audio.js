@@ -1,0 +1,10 @@
+  hum(0.1, st('gone') + 0.9, 0.1, 200); pad(0.1, 4.2, [220, 277, 330]);
+  slam(T_EVENT); for (let x = T_EVENT + 0.3; x < st('compass') - 0.3; x += 0.05 + r() * 0.1) tone(at(x), 2500 + r() * 2000, 0.01, 0.03, 'square');
+  for (let x = st('compass') + 0.6; x < st('birds') - 0.3; x += 0.1) tone(at(x), 900 + 300 * Math.sin(x * 9), 0.05, 0.02, 'triangle');
+  birds(st('birds'), st('aurora')); pad(st('aurora') + 0.1, 4.4, [196, 247, 330], 0.03); sparkle(st('aurora') + 0.8);
+  for (let x = st('rad') + 0.3; x < st('sats') - 0.3; x += 0.25 + r() * 0.3) tone(at(x), 3000, 0.01, 0.04, 'square');
+  for (let x = st('sats') + 2; x < st('gps') - 0.3; x += 0.1) tone(at(x), 1500 + r() * 2000, 0.02, 0.03, 'square');
+  tone(at(st('gps') + 0.6), 700, 0.2, 0.05, 'sine'); tone(at(st('gps') + 0.85), 500, 0.3, 0.05, 'sine');
+  hum(st('air'), st('flip'), 0.16, 140); sadBone(st('mars') + 2.4);
+  boing(st('flip') + 0.6, 220); thump(at(st('fridge') + 0.8), 0.15, 500, 300, 0.2); sparkle(st('fridge') + 2.8);
+  crickets(st('end'), T_FLASH - 0.4); pad(st('end') + 0.1, 4.2, [220, 277, 330]);
