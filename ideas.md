@@ -15,7 +15,7 @@ Skips everything in README §9.
 | 8 | dig_forever | you dug straight down forever | crust 35 km, core 6,371 km, T up to ~5,200 °C | posted |
 | 9 | no_air_5s | Earth had no atmosphere for 5 s | pressure 101 kPa; ears/lungs; water boils ~ at 0.6 kPa | scheduled 12-19 17:41 |
 | 10 | mars_day | you lived on Mars for a day | 24 h 37 min sol; 0.38 g; 0.6% pressure; −63 °C avg | scheduled 12-17 21:04 |
-| 11 | moon_double | the Moon was twice as close | tides ∝ 1/r³ = 8× | scheduled 12-17 12:21 |
+| 11 | moon_double | the Moon was twice as close | tides ∝ 1/r³ = 8× | posted |
 | 12 | no_sleep | nobody ever slept again | humans ~7-9 h; 11 days record | |
 | 13 | water_gone | water disappeared for 1 s | body ~60% water, mass 7e... | |
 | 14 | sun_double | the Sun was twice as big | luminosity ∝ R²T⁴ | |
