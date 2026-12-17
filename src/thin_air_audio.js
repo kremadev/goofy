@@ -1,0 +1,11 @@
+  birds(0.2, st('thin') + 0.8); wind(0.1, st('thin') + 0.8, 0.07, 500); pad(0.1, 4.2, [262, 330, 392]);
+  slam(T_EVENT); tone(at(T_EVENT + 0.3), 400, 3.0, 0.04, 'sine', 120);
+  for (let i = 0; i < 4; i++) noiseShot(at(st('breathe') + 0.4 + i * 1.0), 0.5, 'bandpass', 600, 2, 0.04, 0.2);
+  for (let x = st('boil') + 0.3; x < st('sky') - 0.3; x += 0.12) noiseShot(at(x), 0.05, 'bandpass', 1800, 1, 0.025, 0.004);
+  pad(st('sky') + 0.2, 4.0, [196, 294, 392], 0.025);
+  tone(at(st('sound') + 0.8), 300, 1.0, 0.015, 'sawtooth', 280);
+  hum(st('planes'), st('birds'), 0.1, 500); boing(st('birds') + 2.7, 300);
+  wind(st('wind'), st('bag'), 0.06, 400);
+  noiseShot(at(st('bag') + 1.1), 0.2, 'highpass', 2000, 1, 0.4, 0.002);
+  tone(at(st('meteor') + 0.5), 1200, 1.4, 0.05, 'sine', 200); thump(at(st('meteor') + 1.9), 1.0, 100, 30, 0.8);
+  sadBone(st('pasta') + 2.6); crickets(st('end'), T_FLASH - 0.4); pad(st('end') + 0.1, 4.2, [262, 330, 392]);
